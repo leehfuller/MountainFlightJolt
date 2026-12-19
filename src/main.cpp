@@ -4,6 +4,7 @@
 #include "physics_world.h"
 #include "planet_renderer.h"
 #include "ship.h"
+#include "weather.h"
 
 #include <cstdio>
 #include <cstring>
@@ -59,7 +60,8 @@ struct World {
     PhysicsWorld physics;
     WorldObjects objects;
     ReaperPack reapers;
-    explicit World(uint32_t seed) : terrain(seed), start(findStart(terrain, seed)), physics(terrain), objects(terrain, seed), reapers(terrain, seed, start.position, start.heading) {
+    WeatherSystem weather;
+    explicit World(uint32_t seed) : terrain(seed), start(findStart(terrain, seed)), physics(terrain), objects(terrain, seed), reapers(terrain, seed, start.position, start.heading), weather(seed, start.position, start.heading) {
         terrain.prepare(start.position * (PLANET_RADIUS + START_HEIGHT + 600));
         // The small details are known now, so the height can be exact: over the highest ground of the first kilometre.
         double ground = 0;
@@ -100,11 +102,13 @@ private:
     PlanetRenderer planet;
     ShipModel ship;
     ReaperModel reaperModel;
+    RainRenderer rain;
     std::unique_ptr<World> world;
     FlightController flight;
     ChaseCamera chase;
     Hud hud;
     std::random_device randomSeed;
+    const World* drawnWorld = nullptr; // Whose weather the clouds show.
     bool fromBridge = false, showHelp = true, boosted = false;
     int settling = 3; // Ignore mouse jumps while the window opens or changes size.
     double accumulator = 0;
@@ -136,6 +140,7 @@ private:
         if (IsKeyPressed(KEY_TAB) && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT)) { // Alt+Tab only switches windows.
             loadingScreen("Creating a new world...");
             const double began = GetTime();
+            drawnWorld = nullptr;
             world.reset(); // First free the old world: two of them may not fit in graphics memory.
             world = std::make_unique<World>(randomSeed());
             restart();
@@ -226,6 +231,9 @@ private:
             if (Vector3Length(p) < 3000) shadows.insert(shadows.begin(), {p.x, p.y, p.z, 13});
         }
         ship.castShadow(view, at, axes);
+        world->weather.update(terrain, eye, dt);
+        air.setWeather(world->weather, view, drawnWorld != world.get());
+        drawnWorld = world.get();
 
         BeginDrawing();
         air.begin(view);
@@ -237,8 +245,9 @@ private:
         world->objects.drawGlow(world->physics, view, air, between);
         reaperModel.drawGlow(reapers, world->reapers.bolts(), view, air);
         ship.draw(view, air, at, axes, sunlight, thrust, true);
+        rain.draw(world->weather, view, air, frame.toPlanet(Vector3Scale(nose, shipSpeed)), dt);
         air.finish(view, flash);
-        hud.draw({view, flight, world->objects, reapers, terrain.map(), place, shipSpeed, showHelp, boosted}, dt);
+        hud.draw({view, flight, world->objects, world->weather, reapers, terrain.map(), place, shipSpeed, showHelp, boosted}, dt);
         EndDrawing();
     }
 };

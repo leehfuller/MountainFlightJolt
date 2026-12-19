@@ -1,9 +1,11 @@
 #include "atmosphere_renderer.h"
 #include "sky_shaders.h"
+#include "weather.h"
 
 namespace {
 constexpr int VOLUME_WIDTH = 64, VOLUME_HEIGHT = 40, VOLUME_SLICES = 32;
 constexpr int NOISE_SIZE = 128;
+constexpr int WEATHER_SIZE = 256; // Along a face of the cube, so half a kilometre per pixel.
 constexpr int SAMPLES = 4;
 
 unsigned makeTexture3D(int width, int height, int depth, int internal, unsigned wrap) {
@@ -20,7 +22,7 @@ unsigned makeTexture3D(int width, int height, int depth, int internal, unsigned 
 } // namespace
 
 AtmosphereRenderer::AtmosphereRenderer()
-    : airVolume(FULLSCREEN_VERTEX_SHADER, AIR_VOLUME_SHADER, "the air"), sky(FULLSCREEN_VERTEX_SHADER, SKY_SHADER, "the sky"),
+    : weatherShader(FULLSCREEN_VERTEX_SHADER, WEATHER_SHADER, "the weather"), airVolume(FULLSCREEN_VERTEX_SHADER, AIR_VOLUME_SHADER, "the air"), sky(FULLSCREEN_VERTEX_SHADER, SKY_SHADER, "the sky"),
       clouds(FULLSCREEN_VERTEX_SHADER, CLOUD_SHADER, "the clouds"), composite(FULLSCREEN_VERTEX_SHADER, COMPOSITE_SHADER, "the clouds in front"), present(FULLSCREEN_VERTEX_SHADER, PRESENT_SHADER, "the final picture") {
     const GpuShader sunlightShader(FULLSCREEN_VERTEX_SHADER, SUNLIGHT_SHADER, "sunlight"), bounceShader(FULLSCREEN_VERTEX_SHADER, BOUNCE_SHADER, "scattered light"),
         noiseShader(FULLSCREEN_VERTEX_SHADER, CLOUD_NOISE_SHADER, "cloud shapes");
@@ -28,6 +30,14 @@ AtmosphereRenderer::AtmosphereRenderer()
     bounce = makeTexture2D(32, 32, GL_RGBA16F, GL_RGBA, GL_FLOAT);
     volume = makeTexture3D(VOLUME_WIDTH, VOLUME_HEIGHT, VOLUME_SLICES, GL_RGBA16F, GL_CLAMP_TO_EDGE);
     noise = makeTexture3D(NOISE_SIZE, NOISE_SIZE, NOISE_SIZE, GL_RGBA8, GL_REPEAT);
+    glGenTextures(1, &weatherMap);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, weatherMap);
+    for (int face = 0; face < 6; ++face) glTexImage2D(GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face), 0, GL_RGBA16F, WEATHER_SIZE, WEATHER_SIZE, 0, GL_RGBA, GL_FLOAT, nullptr);
+    for (const unsigned axis : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R}) glTexParameteri(GL_TEXTURE_CUBE_MAP, axis, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
     glGenFramebuffers(1, &work);
     glBindFramebuffer(GL_FRAMEBUFFER, work);
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
@@ -59,7 +69,7 @@ AtmosphereRenderer::AtmosphereRenderer()
 
 AtmosphereRenderer::~AtmosphereRenderer() {
     freeTargets();
-    for (const unsigned id : {sunlight, bounce, volume, noise}) glDeleteTextures(1, &id);
+    for (const unsigned id : {sunlight, bounce, volume, noise, weatherMap}) glDeleteTextures(1, &id);
     glDeleteFramebuffers(1, &work);
 }
 
@@ -110,6 +120,45 @@ void AtmosphereRenderer::apply(const GpuShader& shader, const SceneView& view) c
     shader.texture("sunlightMap", SLOT_SUNLIGHT, sunlight);
     shader.texture("airVolume", SLOT_AIR, volume, GL_TEXTURE_3D);
     shader.texture("cloudNoise", SLOT_CLOUDS, noise, GL_TEXTURE_3D);
+    shader.texture("weatherMap", SLOT_WEATHER, weatherMap, GL_TEXTURE_CUBE_MAP);
+    shader.set("cloudTurn", cloudTurn);
+    shader.set("cloudTime", cloudTime);
+    shader.set("lightning", lightning);
+}
+
+void AtmosphereRenderer::setWeather(const WeatherSystem& weather, const SceneView& view, bool newWorld) {
+    cloudTurn = {float(std::cos(weather.turned())), float(std::sin(weather.turned()))};
+    cloudTime = float(weather.time());
+    lightning = 0;
+    for (size_t i = 0; i < 6; ++i) {
+        flashes[i] = {0, 0, 0, 0};
+        if (i >= weather.lightning().size()) continue;
+        const Lightning& l = weather.lightning()[i];
+        const Vector3 at = view.relative(l.from);
+        flashes[i] = {at.x, at.y, at.z, 5 * std::max(l.power(), 0.0f)};
+        lightning += std::max(l.power(), 0.0f) * 0.9f / (1 + Vector3LengthSqr(at) / 4e7f);
+    }
+    rlDrawRenderBatchActive();
+    glBindFramebuffer(GL_FRAMEBUFFER, work);
+    glViewport(0, 0, WEATHER_SIZE, WEATHER_SIZE);
+    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
+    Vector4 storms[WeatherSystem::STORMS];
+    float strengths[WeatherSystem::STORMS];
+    for (int i = 0; i < WeatherSystem::STORMS; ++i) {
+        const Storm& s = weather.storms()[size_t(i)];
+        storms[i] = {float(s.middle.x), float(s.middle.y), float(s.middle.z), s.radius};
+        strengths[i] = s.strength();
+    }
+    weatherShader.texture("cloudNoise", SLOT_CLOUDS, noise, GL_TEXTURE_3D);
+    weatherShader.set("storms", storms, WeatherSystem::STORMS);
+    weatherShader.set("strengths", reinterpret_cast<const Vector4*>(strengths), WeatherSystem::STORMS / 4);
+    weatherShader.set("cubeSize", float(WEATHER_SIZE));
+    weatherShader.set("cloudTime", cloudTime);
+    for (int i = 0; i < (newWorld ? 6 : 1); ++i, nextFace = (nextFace + 1) % 6) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + nextFace), weatherMap, 0);
+        weatherShader.set("cubeFace", nextFace);
+        drawFullscreen();
+    }
 }
 
 void AtmosphereRenderer::setRays(const GpuShader& shader, const SceneView& view) const {
@@ -168,6 +217,7 @@ void AtmosphereRenderer::drawSky(const SceneView& view) const {
     apply(clouds, view);
     setRays(clouds, view);
     clouds.texture("depthMap", 1, plainDepth);
+    clouds.set("flashes", flashes, 6);
     drawFullscreen();
     glBindFramebuffer(GL_FRAMEBUFFER, sceneBuffer);
     glViewport(0, 0, width, height);

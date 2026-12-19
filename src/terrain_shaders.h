@@ -50,7 +50,7 @@ vec3 treeTint(int kind, float heat, float vary, float autumn) {
     return kind == 1 ? conifer : kind == 2 ? broad : kind == 3 ? palm : bush;
 }
 // Light on a place whose sun stands in direction `sun`, measured from level.
-void lightPlace(vec3 p, vec3 sun) { lightAt(radiusAt(p), sun.y); }
+void lightPlace(vec3 p, vec3 sun) { lightAt(radiusAt(p), sun.y); underClouds(p); }
 )"
 
 // ---------------------------------------------------------------------------------------------
@@ -149,9 +149,11 @@ float shadowOfThings() {
     return light;
 }
 float shadowOfClouds(float h) {
-    if (h > 2000.0 || sunHere.y < 0.02) return 1.0;
-    vec3 q = planetUp * (PLANET + h) + toPlanet * sunDir * (2000.0 - h) / max(sunHere.y, 0.15);
-    return 1.0 - 0.72 * cloudBase(q, 0.25, 1.5);
+    if (sunHere.y < 0.02) return 1.0;
+    float high = max(2000.0, h); // The storms themselves are dealt with in underClouds().
+    vec3 q = drifted(planetUp * (PLANET + h) + toPlanet * sunDir * (high - h) / max(sunHere.y, 0.15)); vec4 w = weatherAt(q);
+    float base, top; cloudLimits(w, base, top);
+    return 1.0 - 0.74 * cloudDensity(q, max(base + 260.0, high), w, 1.5) * smoothstep(top, base, h);
 }
 
 // Projects a texture from three sides so that cliffs are not stretched. bump collects the world-space normal change.
@@ -238,9 +240,10 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     rock += threeSidedTurned(rockMap, 61.0, weights, rockBump, 0.45) * 0.27;
     rock += threeSided(rockMap, 593.0, weights, rockBump, 0.50) * 0.22;
     rock += threeSided(rockMap, 2730.0, weights, rockBump, 0.45) * 0.23;
-    vec4 soilNear = texture(soilMap, tiled(m, 2730.0)), soilFar = texture(soilMap, tiled(m.yx, 341.0));
+    vec4 soilNear = texture(soilMap, tiled(m, 2730.0)), soilFar = mix(texture(soilMap, tiled(m.yx, 341.0)), texture(soilMap, tiled(turned(m), 149.0)), 0.5);
+    soilFar.b = 0.4 + (soilFar.b - 0.4) * 1.4; // Two sizes hide the repetition, but have less contrast.
     vec4 blade = texture(grassMap, tiled(m, 6553.0)), bladeWide = texture(grassMap, tiled(m.yx, 1300.0));
-    float wide = texture(soilMap, tiled(m, 21.0)).a, middle = texture(soilMap, tiled(m, 170.0)).a;
+    float wide = texture(soilMap, tiled(m, 21.0)).a, middle = 0.47 + (texture(soilMap, tiled(m, 170.0)).a - 0.47) * 0.45 + (texture(soilMap, tiled(turned(m), 31.0)).a - 0.47) * 0.85;
     vec4 plants = texture(coverMap, coverUV(tilePos)); feature.r = plants.g;
 
     float heat = climate.r - h * LAPSE;

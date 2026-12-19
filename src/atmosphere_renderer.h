@@ -3,12 +3,17 @@
 #pragma once
 #include "scene_view.h"
 
+class WeatherSystem;
+
 class AtmosphereRenderer {
 public:
     AtmosphereRenderer(); // Needs an open window. Throws std::runtime_error on failure.
     ~AtmosphereRenderer();
     AtmosphereRenderer(const AtmosphereRenderer&) = delete;
     AtmosphereRenderer& operator=(const AtmosphereRenderer&) = delete;
+
+    // Tells the clouds about the storms. Call before begin(). A new world needs the whole map at once.
+    void setWeather(const WeatherSystem& weather, const SceneView& view, bool newWorld);
 
     // One picture: begin(), all the solid things, drawSky(), all the see-through things, finish().
     void begin(const SceneView& view);
@@ -27,11 +32,15 @@ private:
 
     void resolve() const;
 
-    GpuShader airVolume, sky, clouds, composite, present;
-    unsigned sunlight = 0, bounce = 0, volume = 0, noise = 0;
+    GpuShader weatherShader, airVolume, sky, clouds, composite, present;
+    unsigned sunlight = 0, bounce = 0, volume = 0, noise = 0, weatherMap = 0;
     unsigned work = 0;                                        // Framebuffer for all the small passes.
     unsigned sceneBuffer = 0, sceneColor = 0, sceneDepth = 0; // With four samples per pixel.
     unsigned plainBuffer = 0, plainColor = 0, plainDepth = 0; // The same with one.
     unsigned cloudColor = 0;
     int width = 0, height = 0;
+    int nextFace = 0;                                         // One face of the weather map is renewed per frame.
+    Vector2 cloudTurn{1, 0};
+    float cloudTime = 0, lightning = 0;
+    Vector4 flashes[6]{};
 };

@@ -3,6 +3,7 @@
 #include "flight_controller.h"
 #include "reaper.h"
 #include "rlgl.h"
+#include "weather.h"
 #include "world_objects.h"
 
 #include <string>
@@ -13,6 +14,7 @@ public:
         const SceneView& view;
         const FlightController& flight;
         const WorldObjects& objects;
+        const WeatherSystem& weather;
         const std::vector<Reaper>& reapers;
         Texture2D map;
         Vec3d ship;
@@ -150,6 +152,7 @@ private:
             rlVertex2f(float(left) + x * float(w), float(top) + y * float(h));
         });
         const auto at = [&](Vec3d place) { const Vector2 p = onMap(place); return Vector2{float(left) + p.x * float(w), float(top) + p.y * float(h)}; };
+        for (const Storm& storm : s.weather.storms()) if (storm.strength() > 0.3f) DrawCircleV(at(s.weather.fromClouds(storm.middle)), storm.radius * 0.6f / 524288 * float(w), {225, 228, 240, 150});
         for (const Survivor& v : s.objects.survivors()) dot2(at(v.place), 1.8f, RESCUE);
         arrow(at(s.ship), s.flight.heading() * DEG2RAD);
         for (const Reaper& r : s.reapers) dot2(at(r.place), 2.2f, ENEMY);
@@ -179,6 +182,12 @@ private:
             if (far > 0.96f) { p = Vector2Scale(p, 0.96f / far); r *= 0.7f; }
             dot2({middleX + p.x * half, middleY + p.y * half}, r, color);
         };
+        BeginScissorMode(int(float(left) * scale), int(float(top) * scale), int(size * scale), int(size * scale));
+        for (const Storm& storm : s.weather.storms()) if (storm.strength() > 0.3f) {
+            const Vec3d off = s.weather.fromClouds(storm.middle) * PLANET_RADIUS - up * PLANET_RADIUS;
+            if (length(off) < 40000) DrawCircleGradient({middleX + float(dot(off, right) / NEARBY_REACH) * half, middleY - float(dot(off, ahead) / NEARBY_REACH) * half}, float(storm.radius * 0.75 / NEARBY_REACH) * half, {225, 228, 240, 190}, {190, 196, 215, 50});
+        }
+        EndScissorMode();
         for (const Survivor& v : s.objects.survivors()) show(v.place, 3, RESCUE, &v == s.objects.nearestSurvivor(s.ship));
         for (const Reaper& r : s.reapers) show(r.place, 3.4f + 1.2f * beat(), ENEMY, true);
         arrow({middleX, middleY}, 0);

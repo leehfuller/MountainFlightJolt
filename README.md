@@ -60,12 +60,13 @@ The top map shows the whole planet with north at the top, and the dark half is w
 - **Planet** (`TerrainSystem`): a cube-sphere with a radius of 83.4 km, so one trip around it is 524 km. Six quadtrees of tiles are generated on the graphics card when you come near them, from noise in 3D, so there are no seams and no edges. The finest tiles have a height every 4 m. At most 900 tiles are kept.
 - **Precision**: positions are doubles with their origin in the middle of the planet. The scene is drawn relative to the camera, with a logarithmic depth buffer that covers a blade of grass and the whole globe at once. Jolt's origin follows the ship.
 - **Drawing the ground** (`PlanetRenderer`): CDLOD with 2 m triangles near the ship, blended so that they do not pop. Trees are real 3D shapes near the ship and a painted canopy beyond. Grass is drawn blade by blade.
-- **Air** (`AtmosphereRenderer`): scattering of sunlight in air with Rayleigh, dust and ozone, worked out on the graphics card every frame. The clouds are raymarched in a layer from 1500 to 3000 m and stop at whatever is in front of them. The sun stands still, so the planet has a day side, sunsets and a night side.
+- **Air** (`AtmosphereRenderer`): scattering of sunlight in air with Rayleigh, dust and ozone, worked out on the graphics card every frame. The sun stands still, so the planet has a day side, sunsets and a night side.
 - **Physics** (`PhysicsWorld`): Jolt at 60 Hz. The ground near the ship is made of `HeightFieldShape` tiles, built on another thread and removed behind the ship. Gravity points to the middle of the planet. The ship is a ball of 12 m radius without gravity, so its nose can poke into a cliff. The sea is solid.
 - **Things** (`WorldObjects`): boulders, crates and barrels roll and tumble. Rock spires and radio masts stand in the way. Impacts make dust and sparks, shake the view and cost speed.
 - **Reapers** (`ReaperPack`, `ReaperModel`): they wander around a region, climb over mountains, keep away from the ship and each other, and now and then fire plasma at the ground. They do not hunt the ship, and nothing can be destroyed. The shader has Fresnel iridescence, pulsing veins, an eye that brightens before a shot, breathing armour, and plasma that gathers between the blades.
-- **Tuning**: for slower graphics cards, lower `LEVEL_REACH` in `src/terrain_system.h` and the ranges at the top of `src/planet_renderer.cpp`. `PEAK_HEIGHT` in `src/world_shaders.h` sets the mountain height.
-- **Limits**: trees and grass have no collision. Only the ship casts an exact shadow; other things have a round one. Clouds cast no shadows on the ground.
+- **Weather** (`WeatherSystem`): 36 storms at a time grow, drift east with the wind and fade again in random places, and there is always one some 17 km from the start. Clouds are raymarched through a map of the whole sky that says how cloudy, tall and stormy each place is. They reach from 1 km up to 9.3 km, where storms spread out into an anvil, with thin ice clouds at 10.8 km. Below a storm it gets dark, with rain (snow in the cold), lightning, and a rainbow opposite the sun. Pale discs on the maps are storms.
+- **Tuning**: for slower graphics cards, lower the 112 steps in `drawClouds` in `src/sky_shaders.h`, `LEVEL_REACH` in `src/terrain_system.h` and the ranges at the top of `src/planet_renderer.cpp`. `PEAK_HEIGHT` in `src/world_shaders.h` sets the mountain height.
+- **Limits**: trees and grass have no collision. Only the ship casts an exact shadow; other things have a round one.
 
 ## Source layout
 
@@ -76,6 +77,7 @@ The top map shows the whole planet with north at the top, and the dark half is w
 - `src/terrain_system.*`, `src/world_shaders.h`: generate the planet tile by tile.
 - `src/planet_renderer.*`, `src/terrain_shaders.h`, `src/plants.h`: draw the ground, sea, trees and grass.
 - `src/atmosphere_renderer.*`, `src/sky_shaders.h`: air, sky, clouds and the final picture.
+- `src/weather.*`: storms, lightning and falling rain or snow.
 - `src/physics_world.*`: everything solid.
 - `src/world_objects.*`, `src/props.h`: loose things, obstacles, dust and rescues.
 - `src/reaper.*`, `src/reaper_builder.h`: the Reapers.
@@ -91,5 +93,5 @@ The top map shows the whole planet with north at the top, and the dark half is w
 1. Let the Reapers hunt the ship, and give the ship a weapon and a hull that can fail.
 2. Add sound: engines, wind, impacts and the Reaper's charge.
 3. Give tree trunks near the ship collision.
-4. Let clouds cast shadows on the ground.
+4. Let storms shake the ship and lightning strike it.
 5. Let the planet turn, for a changing time of day.

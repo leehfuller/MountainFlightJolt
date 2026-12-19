@@ -18,6 +18,12 @@ Planet space has its origin in the middle of the planet and uses doubles (`Vec3d
 
 All noise is sampled in 3D at the place on the planet, so neighbouring tiles and faces agree. `heightAt` uses the finest tile there is, and `roughHeightAt` works everywhere but leaves out small shapes.
 
+## Weather
+
+`WeatherSystem` keeps the storms as directions that turn with the wind. `AtmosphereRenderer::setWeather` draws them, together with slowly changing noise, into a cube map: cover, height, storm and base of the clouds. One face is renewed per frame. The map itself is not moved; places are turned against the wind by `drifted` before they are looked up.
+
+`cloudDensity` in `sky_shaders.h` gives the shape of clouds from that map, for the picture and for shadows on the ground. `underClouds` darkens `sunTint` and `skyTint` below storms, so every shader that calls `lightAt` should call it too. The weather stops while the game is paused in a test with a time step of 0.
+
 ## Physics
 
 Each ground tile becomes a height field on the plane that touches the planet in the middle of the tile, bent down with the planet. Each sample is the highest of the ground around it, so the ship can rest a few metres above steep ground. When the ship is more than 4 km from Jolt's origin, all bodies are shifted back by whole metres.

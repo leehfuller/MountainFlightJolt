@@ -53,7 +53,7 @@ float selfShadow(vec3 n) {
     return lit / 9.0;
 }
 void main() {
-    lightAt(radiusAt(offset), dot(upAt(offset), sunDir));
+    lightAt(radiusAt(offset), dot(upAt(offset), sunDir)); underClouds(offset);
     int material = int(look.a * 12.0 + 0.5);
     vec3 view = -normalize(turnedPos + offset), n = normalize(normal);
     if (dot(n, view) < 0.0) n = -n;

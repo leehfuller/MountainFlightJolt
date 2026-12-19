@@ -12,7 +12,6 @@ const vec3 RAYLEIGH = vec3(13.6e-6, 31.8e-6, 77.6e-6); // Blue light scatters mo
 const float MIE = 16.0e-6, RAYLEIGH_SCALE = 2800.0, MIE_SCALE = 1100.0;
 const vec3 OZONE = vec3(2.0e-6, 5.6e-6, 0.3e-6);
 const float SUN_POWER = 11.0;
-const float CLOUD_LOW = 1500.0, CLOUD_HIGH = 3000.0;
 uniform mat4 viewProjection;
 uniform vec3 sunDir;
 uniform vec3 camUp;        // Away from the planet, at the camera.
@@ -24,6 +23,15 @@ uniform float time;
 uniform sampler2D sunlightMap;
 uniform sampler3D airVolume;
 uniform sampler3D cloudNoise;
+uniform samplerCube weatherMap;
+uniform vec2 cloudTurn;    // Cosine and sine of the angle that the wind has turned the clouds by.
+uniform float cloudTime;   // Seconds. Unlike `time` it never starts again.
+uniform float lightning;   // How bright the sky flashes.
+
+// Places turned with the wind, for looking up clouds.
+vec3 drifted(vec3 p) { return vec3(cloudTurn.x * p.x - cloudTurn.y * p.z, p.y, cloudTurn.x * p.z + cloudTurn.y * p.x); }
+vec4 weatherAt(vec3 q) { return textureLod(weatherMap, q, 0.0); } // Cover, tallness, storm, height of the base.
+float rainOf(vec4 w) { return smoothstep(0.36, 0.66, w.b); }
 
 // Depth grows with the logarithm of the distance, so that both a hull plate and a far mountain have enough of it.
 vec4 project(vec3 p) { vec4 q = viewProjection * vec4(p, 1.0); q.z = (log2(max(q.w, 0.0) + 1.0) * 0.1 - 1.0) * q.w; return q; }
@@ -43,6 +51,13 @@ void lightAt(float r, float mu) {
     float day = smoothstep(-0.14, 0.26, mu), thin = exp(-max(r - PLANET, 0.0) / 9000.0);
     skyTint = (vec3(0.34, 0.46, 0.66) * day + vec3(0.17, 0.085, 0.09) * exp(-mu * mu / 0.012)) * (0.35 + 0.65 * thin) + vec3(0.250, 0.340, 0.540) * (1.0 - day);
 }
+// Storm clouds take away most of the light below them. Call after lightAt().
+void underClouds(vec3 p) {
+    vec3 q = camPlanet + toPlanet * p; float h = length(q) - PLANET;
+    float storm = smoothstep(0.10, 0.50, weatherAt(drifted(q)).b) * smoothstep(6500.0, 1500.0, h);
+    sunTint *= 1.0 - 0.93 * storm;
+    skyTint = skyTint * mix(vec3(1.0), vec3(0.42, 0.47, 0.47), storm) + vec3(0.55, 0.62, 0.90) * lightning * (0.25 + 0.75 * storm);
+}
 // Warm sun, blue sky, and a little light bounced off the ground. n is in level axes, and `shade` is how much sky is visible.
 vec3 lightOn(vec3 n, vec3 sun, float direct, float shade) {
     float fill = 0.75 + 0.5 * dot(n, normalize(vec3(-sun.x, 0.6, -sun.z))); // Keeps relief visible in shadow.
@@ -57,11 +72,32 @@ float airEntry(vec3 dir) { // Distance to the top of the air for a camera out in
 )"
 // How cloudy it is around a place in planet space.
 #define CLOUD_GLSL R"(
-float cloudiness(vec3 q) { return smoothstep(0.42, 0.72, textureLod(cloudNoise, q / 61000.0, 0.0).r * 0.62 + textureLod(cloudNoise, q / 23000.0 + 0.37, 0.0).r * 0.38); }
-float cloudShape(vec3 q, float lod) { return textureLod(cloudNoise, (q + vec3(time * 9.0, 0.0, time * 5.0)) / 8200.0, lod).r; }
-float cloudBase(vec3 q, float part, float lod) { // part is the height inside the layer.
-    float cover = cloudiness(q), profile = smoothstep(0.0, 0.12, part) * smoothstep(1.0, 0.25, part);
-    return clamp((cloudShape(q, lod) * profile - (1.0 - 0.72 * cover)) / 0.30, 0.0, 1.0);
+// Where the clouds over a place begin and end, in metres above the sea. w is from weatherAt().
+const float STORM_TOP = 9300.0;
+float fairTop(vec4 w, float base) { return base + 380.0 + 4700.0 * w.g * w.g; }
+void cloudLimits(vec4 w, out float base, out float top) {
+    base = mix(1300.0 + 900.0 * w.a, 1000.0, smoothstep(0.10, 0.40, w.b));
+    top = w.b > 0.02 ? STORM_TOP : fairTop(w, base);
+}
+// q is from drifted(), and h is its height above the sea.
+float cloudDensity(vec3 q, float h, vec4 w, float lod) {
+    float base, top; cloudLimits(w, base, top);
+    if (h <= base || h >= top) return 0.0;
+    float fair = fairTop(w, base), part = (h - base) / (fair - base), d = 0.0;
+    vec3 s = q * (1.0 - cloudTime * 3.5 / PLANET); // The billows keep rising.
+    float shape = textureLod(cloudNoise, s / 8200.0, lod).r, heaps = shape;
+    if (top - base > 1800.0) heaps = textureLod(cloudNoise, s / 3100.0 + 0.4, lod + 1.0).r;
+    if (part < 1.0) // Fair clouds get narrower towards the top.
+        d = (mix(shape, heaps, 0.42) * smoothstep(0.0, 170.0, h - base) * smoothstep(1.0, 0.30, part) - (1.0 - 0.74 * w.r + 0.20 * part)) / 0.28;
+    if (w.b > 0.02) { // A storm is a tower that spreads out into an anvil where it can rise no further.
+        part = (h - base) / (STORM_TOP - base);
+        float b = w.b + (shape - 0.5) * 0.40 + (heaps - 0.5) * 0.42; // Great bulges on its sides.
+        float tower = b - mix(0.26, 0.56, smoothstep(0.0, 0.35, part)) - 0.45 * smoothstep(0.80, 1.0, part);
+        float anvil = w.b + (shape - 0.5) * 0.34 + (heaps - 0.5) * 0.10 - mix(0.75, 0.14, smoothstep(0.45, 0.78, part)) - 0.75 * smoothstep(0.78, 0.97, part);
+        // Pouches hang from the bottom.
+        d = max(d, max(tower / 0.16, anvil / 0.22) * smoothstep(0.0, 170.0, h - base - 420.0 * heaps));
+    }
+    return clamp(d, 0.0, 1.0);
 }
 )"
 // For fragment shaders: the air between the camera and what is drawn.
@@ -224,62 +260,164 @@ void main() {
 )";
 
 // Walks through the cloud layer, stopping at whatever the scene has drawn there. Runs at half size.
-static const char* const CLOUD_SHADER = "#version 330\n" SCENE_GLSL CLOUD_GLSL FINISH_GLSL RAY_GLSL R"(
-uniform sampler2D depthMap;
+// A map of the weather on one face of a cube: how cloudy, how tall, how stormy, and how high the clouds begin. The map
+// turns with the wind.
+static const char* const WEATHER_SHADER = R"(#version 330
+const float PLANET = 83443.0268;
+uniform int cubeFace;
+uniform float cubeSize, cloudTime;
+uniform sampler3D cloudNoise;
+uniform vec4 storms[36];     // Direction of the middle, and radius in metres.
+uniform vec4 strengths[9];
 out vec4 result;
-float puffiness(vec3 q, float part, float lod) {
-    float d = cloudBase(q, part, lod);
-    if (d <= 0.0 || lod > 2.5) return d;
-    float wisps = textureLod(cloudNoise, q / 1150.0 + vec3(time * 0.006), lod).g;
-    return clamp((d - wisps * 0.55 * (1.0 - d)) / 0.75, 0.0, 1.0);
+float field(vec3 p, float size, float shift) { return textureLod(cloudNoise, p / size + shift, 0.0).r; }
+void main() {
+    vec2 s = gl_FragCoord.xy / cubeSize * 2.0 - 1.0;
+    vec3 dir = normalize(cubeFace == 0 ? vec3(1.0, -s.y, -s.x) : cubeFace == 1 ? vec3(-1.0, -s.y, s.x) : cubeFace == 2 ? vec3(s.x, 1.0, s.y) :
+                         cubeFace == 3 ? vec3(s.x, -1.0, -s.y) : cubeFace == 4 ? vec3(s.x, -s.y, 1.0) : vec3(-s.x, -s.y, -1.0));
+    vec3 p = dir * (PLANET + cloudTime * 5.0); // Moving outwards through the noise changes the weather without pushing it along.
+    float region = field(p, 250000.0, 0.7), local = field(p, 14000.0, 0.2);
+    float cover = smoothstep(0.45, 0.80, field(p, 61000.0, 0.0) * 0.62 + field(p, 23000.0, 0.37) * 0.38 + (region - 0.5) * 0.45);
+    float tall = clamp(smoothstep(0.42, 0.85, local) * 0.85 + smoothstep(0.50, 0.80, region) * 0.35, 0.0, 1.0) * sqrt(cover);
+    float storm = 0.0, ragged = (field(p, 30000.0, 0.5) - 0.5) * 0.55 + (local - 0.5) * 0.18;
+    for (int i = 0; i < 36; ++i) storm = max(storm, strengths[i / 4][i % 4] * smoothstep(1.0, 0.25, length(dir - storms[i].xyz) * PLANET / storms[i].w + ragged));
+    result = vec4(max(cover, smoothstep(0.02, 0.30, storm) * 0.85), tall, storm, field(p, 47000.0, 0.15));
 }
+)";
+static const char* const CLOUD_SHADER = "#version 330\n" SCENE_GLSL CLOUD_GLSL FINISH_GLSL RAY_GLSL R"(
+const float CLOUD_LOW = 1000.0, CLOUD_HIGH = 9300.0, VEIL = 10800.0;
+uniform sampler2D depthMap;
+uniform vec4 flashes[6];  // Lightning inside the clouds: middle relative to the camera, and brightness.
+out vec4 result;
 float phase(float c, float g) { return 0.0796 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * c, 1.5); }
 void shell(vec3 dir, float radius, out float a, out float b) { // Where a ray enters and leaves a sphere.
     float m = camRadius * dot(camUp, dir), hit = m * m - (camRadius - radius) * (camRadius + radius);
     if (hit < 0.0) { a = 1e9; b = -1e9; return; }
     a = -m - sqrt(hit); b = -m + sqrt(hit);
 }
+vec4 airAt(vec2 pixel, vec3 dir, float dist) {
+    float w = sqrt(clamp((dist - airEntry(dir)) / AIR_REACH, 0.0, 1.0)), near = clamp(w * AIR_SLICES * 2.0, 0.0, 1.0);
+    vec4 air = textureLod(airVolume, vec3(pixel / screen, w), 0.0);
+    return vec4(air.rgb * near * near, mix(1.0, air.a, near * near));
+}
+vec4 layer(vec2 pixel, vec3 dir, vec3 light, float cover, float dist) { // Light is already multiplied by cover.
+    if (cover < 0.003) return vec4(0.0);
+    vec4 air = airAt(pixel, dir, dist);
+    return vec4(tone(light / cover * throughAir(air.a) + air.rgb) * cover, cover);
+}
+vec4 over(vec4 front, vec4 back) { return front + back * (1.0 - front.a); }
+vec3 fromFlashes(vec3 p) {
+    vec3 light = vec3(0.0);
+    for (int i = 0; i < 6; ++i) if (flashes[i].w > 0.0) { vec3 d = p - flashes[i].xyz; light += vec3(0.75, 0.85, 1.35) * flashes[i].w / (1.0 + dot(d, d) / 1.1e6); }
+    return light;
+}
+float shift;        // Differs from pixel to pixel. The 4x4 blur later removes the pattern exactly.
+float limit;        // What is further away than this is hidden.
+vec3 sunCloud;      // The sun as the clouds see it.
+float heightOf(float mu, float t) { return sqrt(camRadius * camRadius + 2.0 * camRadius * mu * t + t * t) - PLANET; }
+
+vec4 drawClouds(vec2 pixel, vec3 dir) {
+    float mu = dot(camUp, dir), a0, a1, b0, b1, start, end, ground = groundAhead(dir, PLANET);
+    shell(dir, PLANET + CLOUD_HIGH, a0, a1); shell(dir, PLANET + CLOUD_LOW, b0, b1);
+    if (a1 < 0.0) return vec4(0.0);
+    if (camRadius < PLANET + CLOUD_LOW) { if (ground > 0.0) return vec4(0.0); start = b1; end = a1; }
+    else { start = max(a0, 0.0); end = b0 > 0.0 && b1 > b0 ? b0 : a1; }
+    end = min(end, min(limit, start + 75000.0));
+    if (end <= start || start > 260000.0) return vec4(0.0);
+
+    float c = dot(dir, sunDir), glow = 0.62 * phase(c, 0.75) + 0.38 * phase(c, -0.18) + 0.045;
+    vec3 dirPlanet = toPlanet * dir, q0 = drifted(camPlanet), along = drifted(dirPlanet), light = vec3(0.0);
+    float through = 1.0, middle = 0.0, weight = 0.0, t = start, first = shift; bool flash = false;
+    for (int i = 0; i < 6; ++i) flash = flash || flashes[i].w > 0.0;
+    for (int i = 0; i < 112 && t < end && through > 0.02; ++i) {
+        float len = clamp(52.0 + t * 0.017, 52.0, 1100.0);
+        float at = t + len * first, h = heightOf(mu, at), base, top;
+        vec3 q = q0 + along * at;
+        vec4 w = weatherAt(q);
+        cloudLimits(w, base, top);
+        if (h < base || h > top || w.r < 0.04) { t += len * 2.2; continue; }
+        float lod = clamp(log2(max(at * 0.0018, len * 0.25) / 64.0), 0.0, 4.0), d = cloudDensity(q, h, w, lod);
+        if (d > 0.0 && lod < 2.8) { // Curls at the edges: ragged below and round above.
+            float part = (h - base) / (top - base), fine = textureLod(cloudNoise, q * (1.0 - cloudTime * 5.0 / PLANET) / 1250.0, lod).g;
+            if (lod < 1.0) fine = mix(fine, textureLod(cloudNoise, q / 390.0 + cloudTime * 0.012, lod + 1.0).g, 0.30 * (1.0 - lod));
+            fine = mix(fine, 1.0 - fine, smoothstep(0.10, 0.35, part) * 0.85);
+            d = clamp((d - fine * 0.58 * (1.0 - d)) / 0.72, 0.0, 1.0);
+        }
+        d *= smoothstep(0.0, 250.0, at); // No hard cut while flying through.
+        if (d <= 0.001) { t += len * 1.25; continue; }
+        float shade = 0.0, reach = 70.0, before = 0.0; // How much cloud lies towards the sun.
+        for (int k = 0; k < 5; ++k) {
+            float s = before + reach * 0.5, up = length(q + sunCloud * s) - PLANET;
+            if (up < CLOUD_HIGH) { vec3 p = q + sunCloud * s; shade += cloudDensity(p, up, weatherAt(p), lod + 0.6) * reach; }
+            before += reach; reach *= 2.0;
+        }
+        lightAt(PLANET + h, dot(q, sunCloud) / (PLANET + h));
+        float part = clamp((h - base) / (top - base), 0.0, 1.0), dark = shade * 0.012, storm = smoothstep(0.04, 0.34, w.b);
+        // Light that has been scattered many times gets deeper into a cloud.
+        float sunny = max(max(exp(-dark), 0.45 * exp(-dark * 0.28)), 0.16 * (1.0 - 0.75 * storm) * exp(-dark * 0.06)) * (1.0 - 0.45 * exp(-d * 5.0) * (0.5 - 0.5 * c));
+        vec3 sky = skyTint * (0.50 + 0.72 * part) * mix(1.0, 0.07 + 0.80 * part * part, storm) * mix(vec3(1.0), mix(vec3(0.55, 1.05, 0.80), vec3(1.05, 0.74, 1.12), smoothstep(0.05, 0.45, part)), storm * (1.0 - part)); // Storms are dark and a little green below, and violet further up.
+        vec3 bright = sunTint * sunny * glow * 5.4 * mix(1.0, 0.25 + 0.60 * smoothstep(0.05, 0.55, part), storm) + sky;
+        if (flash) bright += fromFlashes(dir * at) * 1.6;
+        float left = exp(-d * mix(0.015, 0.021, storm) * len);
+        light += through * (1.0 - left) * bright; middle += through * (1.0 - left) * at; weight += through * (1.0 - left);
+        through *= left; t += len;
+    }
+    return layer(pixel, dir, light, weight, weight > 0.0 ? middle / weight : 1.0);
+}
+
+// Curtains of rain between the storm clouds and the ground, with a rainbow opposite the sun.
+vec4 drawRain(vec2 pixel, vec3 dir) {
+    float mu = dot(camUp, dir), a, b, start = 0.0, end, ground = groundAhead(dir, PLANET); shell(dir, PLANET + CLOUD_LOW + 250.0, a, b);
+    if (b < 0.0) return vec4(0.0);
+    if (camRadius > PLANET + CLOUD_LOW + 250.0) start = max(a, 0.0);
+    end = min(min(b, ground > 0.0 ? ground : 1e9), min(limit, start + 48000.0));
+    if (end <= start || start > 90000.0) return vec4(0.0);
+    vec3 q0 = drifted(camPlanet), along = drifted(toPlanet * dir), light = vec3(0.0);
+    float through = 1.0, middle = 0.0, weight = 0.0, c = dot(dir, sunDir);
+    float bow = acos(clamp(-c, -1.0, 1.0)) * 57.2958, inside = smoothstep(42.6, 40.0, bow);
+    vec3 colors = exp(-pow(vec3(bow) - vec3(42.1, 41.3, 40.4), vec3(2.0)) * 3.2);
+    const int STEPS = 22;
+    for (int i = 0; i < STEPS && through > 0.03; ++i) {
+        float x0 = float(i) / float(STEPS), x1 = float(i + 1) / float(STEPS), len = (x1 * x1 - x0 * x0) * (end - start), t = start + mix(x0 * x0, x1 * x1, shift) * (end - start);
+        vec3 q = q0 + along * t; vec4 w = weatherAt(q); float rain = rainOf(w); if (rain <= 0.0) continue;
+        float h = heightOf(mu, t);
+        // Falling streaks: the noise hardly changes with height, and the wind bends it.
+        vec3 s = normalize(q) * PLANET + vec3(0.35 * h, 0.0, 0.15 * h);
+        float streaks = textureLod(cloudNoise, s / 5200.0, 0.0).r * 0.6 + textureLod(cloudNoise, s / 1500.0 + vec3(0.0, cloudTime * 0.01, 0.0), 0.0).r * 0.5;
+        float d = rain * smoothstep(0.22, 0.75, streaks) * 0.00060;
+        lightAt(PLANET + h, dot(q, sunCloud) / (PLANET + h));
+        float lit = smoothstep(0.75, 0.40, w.b); // Sunshine reaches the edge of the rain.
+        vec3 bright = skyTint * mix(0.20, 0.60, lit) + sunTint * lit * (0.10 + 0.25 * phase(c, 0.8) + 0.05 * inside + 0.38 * colors) + fromFlashes(dir * t) * 0.35;
+        float left = exp(-d * len);
+        light += through * (1.0 - left) * bright; middle += through * (1.0 - left) * t; weight += through * (1.0 - left); through *= left;
+    }
+    return layer(pixel, dir, light, weight, weight > 0.0 ? middle / weight : 1.0);
+}
+
+// Thin, frozen clouds far above all others.
+vec4 drawVeil(vec2 pixel, vec3 dir) {
+    float a, b; shell(dir, PLANET + VEIL, a, b);
+    float t = a > 0.0 ? a : b; if (t < 0.0 || t > limit || t > 260000.0) return vec4(0.0);
+    vec3 q = drifted(camPlanet + toPlanet * dir * t); q *= 1.0 - cloudTime * 2.0 / PLANET;
+    vec3 s = q * vec3(1.0, 3.2, 1.0) / 64000.0, bend = vec3(textureLod(cloudNoise, q / 47000.0, 0.0).r, textureLod(cloudNoise, q / 47000.0 + 0.5, 0.0).r, 0.0) * 0.35;
+    float lod = clamp(log2(t / 30000.0), 0.0, 3.0), where = smoothstep(0.48, 0.80, textureLod(cloudNoise, q / 190000.0 + 0.3, 0.0).r);
+    float cover = where * smoothstep(0.40, 1.0, textureLod(cloudNoise, s + bend, lod).r * 0.6 + textureLod(cloudNoise, s * 4.3 + bend * 2.0, lod).g * 0.55) * 0.55;
+    if (cover < 0.004) return vec4(0.0);
+    lightAt(PLANET + VEIL, dot(q, sunCloud) / length(q));
+    return layer(pixel, dir, (sunTint * (0.22 + 1.6 * phase(dot(dir, sunDir), 0.7)) + skyTint * 0.6) * cover, cover, t);
+}
 void main() {
     vec2 pixel = floor(gl_FragCoord.xy) * 2.0 + 1.0;
     vec3 dir = rayOf(pixel);
     float stored = texelFetch(depthMap, min(ivec2(pixel), ivec2(screen) - 1), 0).r;
-    float depth = stored >= 1.0 ? 1e9 : (exp2(20.0 * stored) - 1.0) / dot(dir, normalize(rayZ));
-    float a0, a1, b0, b1; shell(dir, PLANET + CLOUD_HIGH, a0, a1); shell(dir, PLANET + CLOUD_LOW, b0, b1);
-    result = vec4(0.0);
-    if (a1 < 0.0) return;
-    float start, end, ground = groundAhead(dir, PLANET);
-    if (camRadius < PLANET + CLOUD_LOW) { start = b1; end = a1; if (ground > 0.0) return; }
-    else { start = max(a0, 0.0); end = b0 > 0.0 && b1 > b0 ? b0 : a1; }
-    end = min(end, min(depth, start + 45000.0));
-    if (end <= start || start > 260000.0) return;
-
-    int steps = int(mix(28.0, 64.0, smoothstep(1000.0, 16000.0, end - start)));
-    ivec2 cell = ivec2(gl_FragCoord.xy) & 3; // An ordered pattern that the 4x4 blur later removes exactly.
+    limit = stored >= 1.0 ? 1e9 : (exp2(20.0 * stored) - 1.0) / dot(dir, normalize(rayZ));
+    ivec2 cell = ivec2(gl_FragCoord.xy) & 3;
     const float ORDER[16] = float[](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.);
-    float shift = (ORDER[cell.y * 4 + cell.x] + 0.5) / 16.0, len = (end - start) / float(steps);
-    float through = 1.0, middle = 0.0, weight = 0.0; vec3 light = vec3(0.0);
-    float c = dot(dir, sunDir), glow = 0.65 * phase(c, 0.72) + 0.35 * phase(c, -0.18) + 0.045;
-    vec3 sunPlanet = toPlanet * sunDir, dirPlanet = toPlanet * dir;
-    for (int i = 0; i < steps && through > 0.02; ++i) {
-        float t = start + (float(i) + shift) * len; vec3 q = camPlanet + dirPlanet * t;
-        float r = sqrt(camRadius * camRadius + 2.0 * camRadius * dot(camUp, dir) * t + t * t), part = (r - PLANET - CLOUD_LOW) / (CLOUD_HIGH - CLOUD_LOW);
-        float lod = clamp(log2(max(t * 0.0016, len * 0.25) / 64.0), 0.0, 4.0), d = puffiness(q, part, lod);
-        d *= smoothstep(0.0, 250.0, t); // No hard cut while flying through.
-        if (d <= 0.001) continue;
-        float shade = 0.0, reach = 60.0; // How much cloud lies towards the sun.
-        for (int k = 0; k < 4; ++k) { vec3 s = q + sunPlanet * reach; shade += cloudBase(s, (length(s) - PLANET - CLOUD_LOW) / (CLOUD_HIGH - CLOUD_LOW), lod + 0.5) * reach; reach *= 1.9; }
-        lightAt(r, dot(q, sunPlanet) / r);
-        float dark = shade * 0.011, sunny = max(exp(-dark), 0.45 * exp(-dark * 0.28)) * (1.0 - 0.45 * exp(-d * 5.0) * (0.5 - 0.5 * c));
-        vec3 bright = sunTint * sunny * glow * 5.2 + skyTint * (0.62 + 0.60 * part);
-        float step = exp(-d * 0.016 * len);
-        light += through * (1.0 - step) * bright; middle += through * (1.0 - step) * t; weight += through * (1.0 - step);
-        through *= step;
-    }
-    float cover = weight; if (cover < 0.003) return;
-    vec3 at = dir * (middle / weight);
-    float dist = length(at), w = sqrt(clamp((dist - airEntry(dir)) / AIR_REACH, 0.0, 1.0)), near = clamp(w * AIR_SLICES * 2.0, 0.0, 1.0);
-    vec4 air = textureLod(airVolume, vec3(pixel / screen, w), 0.0); air = vec4(air.rgb * near * near, mix(1.0, air.a, near * near));
-    result = vec4(tone(light / cover * throughAir(air.a) + air.rgb) * cover, cover);
+    shift = (ORDER[cell.y * 4 + cell.x] + 0.5) / 16.0;
+    sunCloud = drifted(toPlanet * sunDir);
+    vec4 clouds = drawClouds(pixel, dir), rain = drawRain(pixel, dir), veil = drawVeil(pixel, dir);
+    result = camRadius < PLANET + CLOUD_LOW + 250.0 ? over(rain, clouds) : over(clouds, rain);
+    result = camRadius < PLANET + VEIL ? over(result, veil) : over(veil, result);
 }
 )";
 

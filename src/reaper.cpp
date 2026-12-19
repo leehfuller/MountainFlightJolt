@@ -51,7 +51,7 @@ void main() {
     int material = int(look.a + 0.5);
     vec3 view = -normalize(worldPos), n = normalize(normal), up = upAt(offset);
     if (dot(n, view) < 0.0) n = -n;
-    lightAt(radiusAt(offset), dot(up, sunDir));
+    lightAt(radiusAt(offset), dot(up, sunDir)); underClouds(offset);
     float beat = pow(0.5 + 0.5 * sin(time * 3.1 + phase - local.z * 0.42), 3.0); // Runs from the heart to the blades.
     vec3 color, glow = vec3(0.0); float gloss = 60.0, shine = 0.5;
 

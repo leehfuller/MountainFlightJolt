@@ -36,7 +36,7 @@ out vec4 finalColor;
 void main() {
     if (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) >= shown) discard;
     vec3 n = normalize(normal), up = upAt(offset), color = pow(look.rgb, vec3(2.0));
-    lightAt(radiusAt(offset), dot(up, sunDir));
+    lightAt(radiusAt(offset), dot(up, sunDir)); underClouds(offset);
     if (look.a > 0.4 && look.a < 0.6) { // Rock, with the ground's own texture from three sides.
         vec3 w = pow(abs(n), vec3(4.0)); w /= w.x + w.y + w.z;
         vec4 x = texture(rockMap, local.zy / 9.0), y = texture(rockMap, local.xz / 9.0), z = texture(rockMap, local.xy / 9.0);
@@ -78,7 +78,7 @@ void main() {
     }
     float d = dot(at, at); if (d > 1.0) discard;
     if (kind == 1) { finalColor = finishGlow(color.rgb * 3.0 * exp(-d * 4.0) * color.a, worldPos); return; }
-    lightAt(radiusAt(offset), dot(upAt(offset), sunDir));
+    lightAt(radiusAt(offset), dot(upAt(offset), sunDir)); underClouds(offset);
     float soft = (1.0 - d) * (1.0 - d) * (0.55 + 0.45 * texture(cloudNoise, vec3(at * 0.10, color.a + offset.x * 0.001)).g) * color.a;
     finalColor = vec4(finish(color.rgb * (sunTint * 0.5 + skyTint), worldPos).rgb * soft, soft);
 }
