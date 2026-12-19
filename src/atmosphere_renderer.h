@@ -19,7 +19,7 @@ public:
     void begin(const SceneView& view);
     // Adds the sky, and the clouds that are in front of the solid things. Afterwards OpenGL is ready for see-through
     // things: shaders give colours that are already multiplied by their alpha.
-    void drawSky(const SceneView& view) const;
+    void drawSky(const SceneView& view);
     // Puts the picture on the screen. `flash` (0 to 1) reddens the edges.
     void finish(const SceneView& view, float flash) const;
     // Gives a shader built on SCENE_GLSL everything it needs about the frame and the air.
@@ -32,12 +32,17 @@ private:
 
     void resolve() const;
 
-    GpuShader weatherShader, airVolume, sky, clouds, composite, present;
+    GpuShader weatherShader, airVolume, sky, clouds, cloudHistory, composite, present;
     unsigned sunlight = 0, bounce = 0, volume = 0, noise = 0, weatherMap = 0;
     unsigned work = 0;                                        // Framebuffer for all the small passes.
     unsigned sceneBuffer = 0, sceneColor = 0, sceneDepth = 0; // With four samples per pixel.
     unsigned plainBuffer = 0, plainColor = 0, plainDepth = 0; // The same with one.
-    unsigned cloudColor = 0;
+    unsigned cloudColor = 0, cloudDistance = 0;                // What is traced in this frame, at half the size.
+    unsigned cloudFull[2]{}, cloudDepth[2]{};                 // The full picture of the clouds, for this frame and the last.
+    unsigned tracePass = 0, historyPass[2]{};                 // Their framebuffers.
+    int cloudFrame = 0;
+    float keepClouds = 0;                                     // 0 after a jump, when the last frame is of no use.
+    SceneView lastView;
     int width = 0, height = 0;
     int nextFace = 0;                                         // One face of the weather map is renewed per frame.
     Vector2 cloudTurn{1, 0};

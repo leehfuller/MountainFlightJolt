@@ -156,6 +156,7 @@ float shadowOfClouds(float h) {
     return 1.0 - 0.74 * cloudDensity(q, max(base + 260.0, high), w, 1.5) * smoothstep(top, base, h);
 }
 
+)" R"( // Visual Studio 2022 allows no more than 16 kB in one piece.
 // Projects a texture from three sides so that cliffs are not stretched. bump collects the world-space normal change.
 vec2 threeSided(sampler2D map, float tiles, vec3 weights, inout vec3 bump, float strength) {
     vec4 x = texture(map, tiled(flatPos.zy, tiles)), y = texture(map, tiled(flatPos.xz, tiles)), z = texture(map, tiled(flatPos.xy, tiles));

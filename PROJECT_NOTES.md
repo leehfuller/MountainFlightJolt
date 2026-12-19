@@ -22,6 +22,10 @@ All noise is sampled in 3D at the place on the planet, so neighbouring tiles and
 
 `WeatherSystem` keeps the storms as directions that turn with the wind. `AtmosphereRenderer::setWeather` draws them, together with slowly changing noise, into a cube map: cover, height, storm and base of the clouds. One face is renewed per frame. The map itself is not moved; places are turned against the wind by `drifted` before they are looked up.
 
+Clouds are drawn in two passes: `CLOUD_SHADER` traces one pixel of each block of four into a picture of half the size, and `CLOUD_HISTORY_SHADER` adds that to a full picture which follows the clouds from frame to frame (`cloudFull`). After a jump `keepClouds` is 0 and the history starts again. The scene has 10 bits per colour, and a little noise on the way to the screen hides bands.
+
+Visual Studio 2022 allows 16 kB in one piece of text, so long shaders are split with `)" R"(`.
+
 `cloudDensity` in `sky_shaders.h` gives the shape of clouds from that map, for the picture and for shadows on the ground. `underClouds` darkens `sunTint` and `skyTint` below storms, so every shader that calls `lightAt` should call it too. The weather stops while the game is paused in a test with a time step of 0.
 
 ## Physics

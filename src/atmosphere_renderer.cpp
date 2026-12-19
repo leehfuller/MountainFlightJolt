@@ -5,7 +5,7 @@
 namespace {
 constexpr int VOLUME_WIDTH = 64, VOLUME_HEIGHT = 40, VOLUME_SLICES = 32;
 constexpr int NOISE_SIZE = 128;
-constexpr int WEATHER_SIZE = 256; // Along a face of the cube, so half a kilometre per pixel.
+constexpr int WEATHER_SIZE = 512; // Along a face of the cube, so a quarter of a kilometre per pixel.
 constexpr int SAMPLES = 4;
 
 unsigned makeTexture3D(int width, int height, int depth, int internal, unsigned wrap) {
@@ -23,13 +23,13 @@ unsigned makeTexture3D(int width, int height, int depth, int internal, unsigned 
 
 AtmosphereRenderer::AtmosphereRenderer()
     : weatherShader(FULLSCREEN_VERTEX_SHADER, WEATHER_SHADER, "the weather"), airVolume(FULLSCREEN_VERTEX_SHADER, AIR_VOLUME_SHADER, "the air"), sky(FULLSCREEN_VERTEX_SHADER, SKY_SHADER, "the sky"),
-      clouds(FULLSCREEN_VERTEX_SHADER, CLOUD_SHADER, "the clouds"), composite(FULLSCREEN_VERTEX_SHADER, COMPOSITE_SHADER, "the clouds in front"), present(FULLSCREEN_VERTEX_SHADER, PRESENT_SHADER, "the final picture") {
+      clouds(FULLSCREEN_VERTEX_SHADER, CLOUD_SHADER, "the clouds"), cloudHistory(FULLSCREEN_VERTEX_SHADER, CLOUD_HISTORY_SHADER, "the sharp clouds"), composite(FULLSCREEN_VERTEX_SHADER, COMPOSITE_SHADER, "the clouds in front"), present(FULLSCREEN_VERTEX_SHADER, PRESENT_SHADER, "the final picture") {
     const GpuShader sunlightShader(FULLSCREEN_VERTEX_SHADER, SUNLIGHT_SHADER, "sunlight"), bounceShader(FULLSCREEN_VERTEX_SHADER, BOUNCE_SHADER, "scattered light"),
         noiseShader(FULLSCREEN_VERTEX_SHADER, CLOUD_NOISE_SHADER, "cloud shapes");
     sunlight = makeTexture2D(512, 64, GL_RGBA16F, GL_RGBA, GL_FLOAT);
     bounce = makeTexture2D(32, 32, GL_RGBA16F, GL_RGBA, GL_FLOAT);
     volume = makeTexture3D(VOLUME_WIDTH, VOLUME_HEIGHT, VOLUME_SLICES, GL_RGBA16F, GL_CLAMP_TO_EDGE);
-    noise = makeTexture3D(NOISE_SIZE, NOISE_SIZE, NOISE_SIZE, GL_RGBA8, GL_REPEAT);
+    noise = makeTexture3D(NOISE_SIZE, NOISE_SIZE, NOISE_SIZE, GL_RGBA16, GL_REPEAT);
     glGenTextures(1, &weatherMap);
     glBindTexture(GL_TEXTURE_CUBE_MAP, weatherMap);
     for (int face = 0; face < 6; ++face) glTexImage2D(GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face), 0, GL_RGBA16F, WEATHER_SIZE, WEATHER_SIZE, 0, GL_RGBA, GL_FLOAT, nullptr);
@@ -77,7 +77,8 @@ void AtmosphereRenderer::freeTargets() {
     if (!sceneBuffer) return;
     glDeleteFramebuffers(1, &sceneBuffer); glDeleteFramebuffers(1, &plainBuffer);
     glDeleteRenderbuffers(1, &sceneColor); glDeleteRenderbuffers(1, &sceneDepth);
-    for (const unsigned id : {plainColor, plainDepth, cloudColor}) glDeleteTextures(1, &id);
+    for (const unsigned id : {plainColor, plainDepth, cloudColor, cloudDistance, cloudFull[0], cloudFull[1], cloudDepth[0], cloudDepth[1]}) glDeleteTextures(1, &id);
+    for (const unsigned id : {tracePass, historyPass[0], historyPass[1]}) glDeleteFramebuffers(1, &id);
     sceneBuffer = 0;
 }
 
@@ -88,7 +89,7 @@ void AtmosphereRenderer::resize(int newWidth, int newHeight) {
     glGenFramebuffers(1, &sceneBuffer);
     glGenRenderbuffers(1, &sceneColor); glGenRenderbuffers(1, &sceneDepth);
     glBindRenderbuffer(GL_RENDERBUFFER, sceneColor);
-    glRenderbufferStorageMultisample(GL_RENDERBUFFER, SAMPLES, GL_RGBA8, width, height);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, SAMPLES, GL_RGB10_A2, width, height); // Finer steps than 8 bits, or dark skies show bands.
     glBindRenderbuffer(GL_RENDERBUFFER, sceneDepth);
     glRenderbufferStorageMultisample(GL_RENDERBUFFER, SAMPLES, GL_DEPTH_COMPONENT32F, width, height);
     glBindRenderbuffer(GL_RENDERBUFFER, 0);
@@ -96,9 +97,26 @@ void AtmosphereRenderer::resize(int newWidth, int newHeight) {
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, sceneColor);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sceneDepth);
     bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    plainColor = makeTexture2D(width, height, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST);
+    plainColor = makeTexture2D(width, height, GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, GL_NEAREST);
     plainDepth = makeTexture2D(width, height, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, GL_NEAREST);
     cloudColor = makeTexture2D((width + 1) / 2, (height + 1) / 2, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_NEAREST);
+    cloudDistance = makeTexture2D((width + 1) / 2, (height + 1) / 2, GL_R16F, GL_RED, GL_FLOAT, GL_NEAREST);
+    const auto makePass = [&](unsigned& pass, unsigned first, unsigned second) {
+        const GLenum both[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glGenFramebuffers(1, &pass);
+        glBindFramebuffer(GL_FRAMEBUFFER, pass);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, first, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, second, 0);
+        glDrawBuffers(2, both);
+        ok = ok && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    };
+    makePass(tracePass, cloudColor, cloudDistance);
+    for (int i = 0; i < 2; ++i) {
+        cloudFull[i] = makeTexture2D(width, height, GL_RGBA16F, GL_RGBA, GL_FLOAT);
+        cloudDepth[i] = makeTexture2D(width, height, GL_R16F, GL_RED, GL_FLOAT, GL_NEAREST);
+        makePass(historyPass[i], cloudFull[i], cloudDepth[i]);
+    }
+    keepClouds = 0;
     glGenFramebuffers(1, &plainBuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, plainBuffer);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, plainColor, 0);
@@ -129,6 +147,7 @@ void AtmosphereRenderer::apply(const GpuShader& shader, const SceneView& view) c
 void AtmosphereRenderer::setWeather(const WeatherSystem& weather, const SceneView& view, bool newWorld) {
     cloudTurn = {float(std::cos(weather.turned())), float(std::sin(weather.turned()))};
     cloudTime = float(weather.time());
+    keepClouds = newWorld || length(view.eye - lastView.eye) > 1500 ? 0.0f : 1.0f;
     lightning = 0;
     for (size_t i = 0; i < 6; ++i) {
         flashes[i] = {0, 0, 0, 0};
@@ -202,7 +221,7 @@ void AtmosphereRenderer::resolve() const {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, plainBuffer);
     glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 }
-void AtmosphereRenderer::drawSky(const SceneView& view) const {
+void AtmosphereRenderer::drawSky(const SceneView& view) {
     apply(sky, view);
     setRays(sky, view);
     glDisable(GL_CULL_FACE);
@@ -211,20 +230,40 @@ void AtmosphereRenderer::drawSky(const SceneView& view) const {
     resolve();
 
     glDisable(GL_DEPTH_TEST);
-    glBindFramebuffer(GL_FRAMEBUFFER, work);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cloudColor, 0);
+    constexpr Vector2 ORDER[] = {{0, 0}, {1, 1}, {1, 0}, {0, 1}};
+    const Vector2 traced = ORDER[cloudFrame % 4];
+    const int now = cloudFrame % 2, before = 1 - now;
+    glBindFramebuffer(GL_FRAMEBUFFER, tracePass);
     glViewport(0, 0, (width + 1) / 2, (height + 1) / 2);
     apply(clouds, view);
     setRays(clouds, view);
     clouds.texture("depthMap", 1, plainDepth);
     clouds.set("flashes", flashes, 6);
+    clouds.set("traced", traced);
+    clouds.set("frameNumber", cloudFrame % 64);
     drawFullscreen();
+
+    glBindFramebuffer(GL_FRAMEBUFFER, historyPass[now]);
+    glViewport(0, 0, width, height);
+    apply(cloudHistory, view);
+    setRays(cloudHistory, view);
+    cloudHistory.texture("depthMap", 1, plainDepth);
+    cloudHistory.texture("cloudMap", 2, cloudColor);
+    cloudHistory.texture("distanceMap", 3, cloudDistance);
+    cloudHistory.texture("historyMap", 4, cloudFull[before]);
+    cloudHistory.texture("historyDepth", 5, cloudDepth[before]);
+    cloudHistory.set("lastViewProjection", lastView.viewProjection);
+    cloudHistory.set("lastToPlanet", toFloat(lastView.frame.x), toFloat(lastView.frame.y), toFloat(lastView.frame.z));
+    cloudHistory.set("moved", toFloat(view.eye - lastView.eye));
+    cloudHistory.set("traced", traced);
+    cloudHistory.set("keep", keepClouds * (1 - 0.5f * std::min(lightning, 1.0f))); // Lightning must not leave a trail.
+    drawFullscreen();
+    lastView = view;
+    ++cloudFrame;
     glBindFramebuffer(GL_FRAMEBUFFER, sceneBuffer);
     glViewport(0, 0, width, height);
-    apply(composite, view);
     composite.texture("sceneMap", 0, plainColor);
-    composite.texture("depthMap", 1, plainDepth);
-    composite.texture("cloudMap", 2, cloudColor);
+    composite.texture("cloudMap", 2, cloudFull[now]);
     drawFullscreen();
 
     glEnable(GL_DEPTH_TEST);

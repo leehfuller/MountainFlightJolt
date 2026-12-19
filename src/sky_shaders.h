@@ -288,7 +288,10 @@ static const char* const CLOUD_SHADER = "#version 330\n" SCENE_GLSL CLOUD_GLSL F
 const float CLOUD_LOW = 1000.0, CLOUD_HIGH = 9300.0, VEIL = 10800.0;
 uniform sampler2D depthMap;
 uniform vec4 flashes[6];  // Lightning inside the clouds: middle relative to the camera, and brightness.
-out vec4 result;
+uniform vec2 traced;      // Which pixel of each block of four is traced in this frame.
+uniform int frameNumber;  // Moves the samples along the rays from frame to frame.
+layout(location = 0) out vec4 result;
+layout(location = 1) out vec4 distanceOut;
 float phase(float c, float g) { return 0.0796 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * c, 1.5); }
 void shell(vec3 dir, float radius, out float a, out float b) { // Where a ray enters and leaves a sphere.
     float m = camRadius * dot(camUp, dir), hit = m * m - (camRadius - radius) * (camRadius + radius);
@@ -311,7 +314,9 @@ vec3 fromFlashes(vec3 p) {
     for (int i = 0; i < 6; ++i) if (flashes[i].w > 0.0) { vec3 d = p - flashes[i].xyz; light += vec3(0.75, 0.85, 1.35) * flashes[i].w / (1.0 + dot(d, d) / 1.1e6); }
     return light;
 }
-float shift;        // Differs from pixel to pixel. The 4x4 blur later removes the pattern exactly.
+float shift;        // Differs from pixel to pixel and from frame to frame. The history evens it out.
+float seen = 0.0, seenTotal = 1e-4; // The average distance of all that is seen.
+void see(float dist, float cover) { seen += dist * cover; seenTotal += cover; }
 float limit;        // What is further away than this is hidden.
 vec3 sunCloud;      // The sun as the clouds see it.
 float heightOf(float mu, float t) { return sqrt(camRadius * camRadius + 2.0 * camRadius * mu * t + t * t) - PLANET; }
@@ -329,23 +334,25 @@ vec4 drawClouds(vec2 pixel, vec3 dir) {
     vec3 dirPlanet = toPlanet * dir, q0 = drifted(camPlanet), along = drifted(dirPlanet), light = vec3(0.0);
     float through = 1.0, middle = 0.0, weight = 0.0, t = start, first = shift; bool flash = false;
     for (int i = 0; i < 6; ++i) flash = flash || flashes[i].w > 0.0;
-    for (int i = 0; i < 112 && t < end && through > 0.02; ++i) {
-        float len = clamp(52.0 + t * 0.017, 52.0, 1100.0);
+    for (int i = 0; i < 160 && t < end && through > 0.02; ++i) {
+        float len = clamp(24.0 + t * 0.0150, 24.0, 950.0);
         float at = t + len * first, h = heightOf(mu, at), base, top;
         vec3 q = q0 + along * at;
         vec4 w = weatherAt(q);
         cloudLimits(w, base, top);
         if (h < base || h > top || w.r < 0.04) { t += len * 2.2; continue; }
-        float lod = clamp(log2(max(at * 0.0018, len * 0.25) / 64.0), 0.0, 4.0), d = cloudDensity(q, h, w, lod);
+        float lod = clamp(log2(max(at * 0.0011, len * 0.18) / 64.0), 0.0, 4.0), d = cloudDensity(q, h, w, lod), creases = 1.0;
         if (d > 0.0 && lod < 2.8) { // Curls at the edges: ragged below and round above.
             float part = (h - base) / (top - base), fine = textureLod(cloudNoise, q * (1.0 - cloudTime * 5.0 / PLANET) / 1250.0, lod).g;
-            if (lod < 1.0) fine = mix(fine, textureLod(cloudNoise, q / 390.0 + cloudTime * 0.012, lod + 1.0).g, 0.30 * (1.0 - lod));
+            if (lod < 1.6) fine = mix(fine, textureLod(cloudNoise, q / 390.0 + cloudTime * 0.012, lod + 1.0).g, 0.36 * smoothstep(1.6, 0.6, lod));
+            if (at < 6000.0) fine = mix(fine, textureLod(cloudNoise, q / 118.0 + cloudTime * 0.03, clamp(log2(at * 0.0011 / 0.9), 0.0, 5.0)).g, 0.24 * smoothstep(6000.0, 1500.0, at));
             fine = mix(fine, 1.0 - fine, smoothstep(0.10, 0.35, part) * 0.85);
-            d = clamp((d - fine * 0.58 * (1.0 - d)) / 0.72, 0.0, 1.0);
+            d = clamp((d - fine * 0.80 * (1.0 - d)) / 0.45, 0.0, 1.0);
+            creases = mix(1.0, 1.28 - 0.85 * fine, smoothstep(2.8, 1.2, lod));
         }
         d *= smoothstep(0.0, 250.0, at); // No hard cut while flying through.
         if (d <= 0.001) { t += len * 1.25; continue; }
-        float shade = 0.0, reach = 70.0, before = 0.0; // How much cloud lies towards the sun.
+        float shade = 0.0, reach = 50.0 + 40.0 * fract(shift * 7.0), before = 0.0; // How much cloud lies towards the sun.
         for (int k = 0; k < 5; ++k) {
             float s = before + reach * 0.5, up = length(q + sunCloud * s) - PLANET;
             if (up < CLOUD_HIGH) { vec3 p = q + sunCloud * s; shade += cloudDensity(p, up, weatherAt(p), lod + 0.6) * reach; }
@@ -354,14 +361,15 @@ vec4 drawClouds(vec2 pixel, vec3 dir) {
         lightAt(PLANET + h, dot(q, sunCloud) / (PLANET + h));
         float part = clamp((h - base) / (top - base), 0.0, 1.0), dark = shade * 0.012, storm = smoothstep(0.04, 0.34, w.b);
         // Light that has been scattered many times gets deeper into a cloud.
-        float sunny = max(max(exp(-dark), 0.45 * exp(-dark * 0.28)), 0.16 * (1.0 - 0.75 * storm) * exp(-dark * 0.06)) * (1.0 - 0.45 * exp(-d * 5.0) * (0.5 - 0.5 * c));
-        vec3 sky = skyTint * (0.50 + 0.72 * part) * mix(1.0, 0.07 + 0.80 * part * part, storm) * mix(vec3(1.0), mix(vec3(0.55, 1.05, 0.80), vec3(1.05, 0.74, 1.12), smoothstep(0.05, 0.45, part)), storm * (1.0 - part)); // Storms are dark and a little green below, and violet further up.
+        float sunny = max(max(exp(-dark), 0.45 * exp(-dark * 0.28)), 0.16 * (1.0 - 0.75 * storm) * exp(-dark * 0.06)) * (1.0 - 0.45 * exp(-d * 5.0) * (0.5 - 0.5 * c)) * creases;
+        vec3 sky = skyTint * (0.50 + 0.72 * part) * mix(1.0, creases, 0.6) * mix(1.0, 0.07 + 0.80 * part * part, storm) * mix(vec3(1.0), mix(vec3(0.55, 1.05, 0.80), vec3(1.05, 0.74, 1.12), smoothstep(0.05, 0.45, part)), storm * (1.0 - part)); // Storms are dark and a little green below, and violet further up.
         vec3 bright = sunTint * sunny * glow * 5.4 * mix(1.0, 0.25 + 0.60 * smoothstep(0.05, 0.55, part), storm) + sky;
         if (flash) bright += fromFlashes(dir * at) * 1.6;
-        float left = exp(-d * mix(0.015, 0.021, storm) * len);
+        float left = exp(-d * mix(0.024, 0.030, storm) * len);
         light += through * (1.0 - left) * bright; middle += through * (1.0 - left) * at; weight += through * (1.0 - left);
         through *= left; t += len;
     }
+    see(middle, 1.0); seenTotal += weight - 1.0;
     return layer(pixel, dir, light, weight, weight > 0.0 ? middle / weight : 1.0);
 }
 
@@ -391,6 +399,7 @@ vec4 drawRain(vec2 pixel, vec3 dir) {
         float left = exp(-d * len);
         light += through * (1.0 - left) * bright; middle += through * (1.0 - left) * t; weight += through * (1.0 - left); through *= left;
     }
+    see(middle, 1.0); seenTotal += weight - 1.0;
     return layer(pixel, dir, light, weight, weight > 0.0 ? middle / weight : 1.0);
 }
 
@@ -403,41 +412,82 @@ vec4 drawVeil(vec2 pixel, vec3 dir) {
     float lod = clamp(log2(t / 30000.0), 0.0, 3.0), where = smoothstep(0.48, 0.80, textureLod(cloudNoise, q / 190000.0 + 0.3, 0.0).r);
     float cover = where * smoothstep(0.40, 1.0, textureLod(cloudNoise, s + bend, lod).r * 0.6 + textureLod(cloudNoise, s * 4.3 + bend * 2.0, lod).g * 0.55) * 0.55;
     if (cover < 0.004) return vec4(0.0);
+    see(t * cover, 1.0); seenTotal += cover - 1.0;
     lightAt(PLANET + VEIL, dot(q, sunCloud) / length(q));
     return layer(pixel, dir, (sunTint * (0.22 + 1.6 * phase(dot(dir, sunDir), 0.7)) + skyTint * 0.6) * cover, cover, t);
 }
 void main() {
-    vec2 pixel = floor(gl_FragCoord.xy) * 2.0 + 1.0;
+    vec2 pixel = floor(gl_FragCoord.xy) * 2.0 + traced + 0.5;
     vec3 dir = rayOf(pixel);
     float stored = texelFetch(depthMap, min(ivec2(pixel), ivec2(screen) - 1), 0).r;
     limit = stored >= 1.0 ? 1e9 : (exp2(20.0 * stored) - 1.0) / dot(dir, normalize(rayZ));
-    ivec2 cell = ivec2(gl_FragCoord.xy) & 3;
-    const float ORDER[16] = float[](0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15., 7., 13., 5.);
-    shift = (ORDER[cell.y * 4 + cell.x] + 0.5) / 16.0;
+    // Turning the pattern around in every frame keeps its lines from showing.
+    vec2 grain = floor(gl_FragCoord.xy); if ((frameNumber & 1) == 1) grain = grain.yx; if ((frameNumber & 2) == 2) grain.x = 4096.0 - grain.x;
+    shift = fract(52.9829189 * fract(dot(grain + 5.588238 * float(frameNumber), vec2(0.06711056, 0.00583715))));
     sunCloud = drifted(toPlanet * sunDir);
     vec4 clouds = drawClouds(pixel, dir), rain = drawRain(pixel, dir), veil = drawVeil(pixel, dir);
     result = camRadius < PLANET + CLOUD_LOW + 250.0 ? over(rain, clouds) : over(clouds, rain);
     result = camRadius < PLANET + VEIL ? over(result, veil) : over(veil, result);
+    distanceOut = vec4(seenTotal > 0.003 ? seen / seenTotal * 0.001 : 30.0);
 }
 )";
 
 // Puts the clouds over the scene. Half-size cloud pixels that belong to something nearer or further are left out.
-static const char* const COMPOSITE_SHADER = "#version 330\n" SCENE_GLSL R"(
-uniform sampler2D sceneMap;
+// Builds up a cloud picture in full resolution. Every frame only one of each four pixels is traced, another one each
+// time, and what was seen before is moved along with the clouds and kept.
+static const char* const CLOUD_HISTORY_SHADER = "#version 330\n" SCENE_GLSL RAY_GLSL R"(
 uniform sampler2D depthMap;
+uniform sampler2D cloudMap;      // This frame: a quarter of the pixels.
+uniform sampler2D distanceMap;   // How far away the clouds in them are, in kilometres.
+uniform sampler2D historyMap;
+uniform sampler2D historyDepth;  // The base 2 logarithm of the distance of solid things.
+uniform mat4 lastViewProjection;
+uniform mat3 lastToPlanet;
+uniform vec3 moved;              // The way the camera has come since the last frame, in planet axes.
+uniform vec2 traced;             // Which of the four pixels this frame has.
+uniform float keep;              // 0 if there is no history.
+layout(location = 0) out vec4 result;
+layout(location = 1) out vec4 depthOut;
+float depthAt(ivec2 p) { return 20.0 * texelFetch(depthMap, clamp(p, ivec2(0), ivec2(screen) - 1), 0).r; }
+vec4 history(vec2 p) { // Catmull-Rom, which stays sharp when it is done again every frame.
+    vec2 middle = floor(p - 0.5) + 0.5, f = p - middle;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w = w1 + w2, a = (middle - 1.0) / screen, b = (middle + w2 / w) / screen, c = (middle + 2.0) / screen;
+    vec4 sum = textureLod(historyMap, b, 0.0) * w.x * w.y + textureLod(historyMap, vec2(b.x, a.y), 0.0) * w.x * w0.y + textureLod(historyMap, vec2(b.x, c.y), 0.0) * w.x * w3.y
+             + textureLod(historyMap, vec2(a.x, b.y), 0.0) * w0.x * w.y + textureLod(historyMap, vec2(c.x, b.y), 0.0) * w3.x * w.y;
+    return max(sum / (w.x * w.y + w.x * w0.y + w.x * w3.y + w0.x * w.y + w3.x * w.y), 0.0);
+}
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy), cell = pixel / 2, last = textureSize(cloudMap, 0) - 1;
+    float here = depthAt(pixel), total = 0.0, weights = 0.0, far = 0.0, farTotal = 0.0;
+    vec4 now = vec4(0.0), mean = vec4(0.0), square = vec4(0.0);
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        ivec2 c = clamp(cell + ivec2(x, y), ivec2(0), last), p = c * 2 + ivec2(traced);
+        vec2 off = vec2(p - pixel); float same = 1.0 / (0.02 + abs(depthAt(p) - here)), w = same * exp(-0.42 * dot(off, off));
+        vec4 cloud = texelFetch(cloudMap, c, 0); float away = texelFetch(distanceMap, c, 0).r, sure = same * (cloud.a + 0.001);
+        now += cloud * w; total += w; mean += cloud * same; square += cloud * cloud * same; weights += same; far += away * sure; farTotal += sure;
+    }
+    now /= total; mean /= weights; far = far / farTotal * 1000.0;
+    vec4 spread = sqrt(max(square / weights - mean * mean, 0.0)) * 1.5 + 0.004;
+    result = now; depthOut = vec4(here);
+    if (keep <= 0.0) return;
+    vec3 before = transpose(lastToPlanet) * (toPlanet * (rayOf(gl_FragCoord.xy) * far) + moved);
+    vec4 q = lastViewProjection * vec4(before, 1.0); if (q.w <= 0.0) return;
+    vec2 place = (q.xy / q.w * 0.5 + 0.5) * screen;
+    if (any(lessThan(place, vec2(0.5))) || any(greaterThan(place, screen - 0.5))) return;
+    if (abs(texelFetch(historyDepth, ivec2(place), 0).r - here) > 0.35) return; // Something solid was in the way, or is now.
+    vec4 old = clamp(history(place), mean - spread, mean + spread);
+    bool fresh = all(equal(pixel - cell * 2, ivec2(traced)));
+    result = mix(old, now, max(fresh ? 0.14 : 0.035, 1.0 - keep));
+}
+)";
+static const char* const COMPOSITE_SHADER = R"(#version 330
+uniform sampler2D sceneMap;
 uniform sampler2D cloudMap;
 out vec4 finalColor;
-float distanceAt(ivec2 p) { return exp2(20.0 * texelFetch(depthMap, clamp(p, ivec2(0), ivec2(screen) - 1), 0).r); }
 void main() {
-    ivec2 pixel = ivec2(gl_FragCoord.xy), corner = ivec2(floor((gl_FragCoord.xy - 1.0) * 0.5)) - 1, last = textureSize(cloudMap, 0) - 1;
-    float here = distanceAt(pixel), total = 1e-5; vec4 cloud = vec4(0.0);
-    for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x) {
-        ivec2 p = corner + ivec2(x, y);
-        float there = distanceAt(p * 2 + 1), w = 1.0 / (0.02 + abs(here - there) / min(here, there));
-        cloud += texelFetch(cloudMap, clamp(p, ivec2(0), last), 0) * w; total += w;
-    }
-    cloud /= total;
-    finalColor = vec4(texelFetch(sceneMap, pixel, 0).rgb * (1.0 - cloud.a) + cloud.rgb, 1.0);
+    vec4 cloud = texelFetch(cloudMap, ivec2(gl_FragCoord.xy), 0);
+    finalColor = vec4(texelFetch(sceneMap, ivec2(gl_FragCoord.xy), 0).rgb * (1.0 - min(cloud.a, 1.0)) + cloud.rgb, 1.0);
 }
 )";
 static const char* const PRESENT_SHADER = R"(#version 330
@@ -447,6 +497,8 @@ uniform float flash; // Reddens the edges after an impact.
 out vec4 finalColor;
 void main() {
     vec2 s = gl_FragCoord.xy / screen * 2.0 - 1.0;
-    finalColor = vec4(mix(texelFetch(sceneMap, ivec2(gl_FragCoord.xy), 0).rgb, vec3(0.75, 0.06, 0.03), flash * smoothstep(0.5, 1.7, dot(s, s)) * 0.8), 1.0);
+    // The picture has finer steps of colour than a screen. A little noise hides the steps.
+    float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
+    finalColor = vec4(mix(texelFetch(sceneMap, ivec2(gl_FragCoord.xy), 0).rgb, vec3(0.75, 0.06, 0.03), flash * smoothstep(0.5, 1.7, dot(s, s)) * 0.8) + noise / 255.0, 1.0);
 }
 )";
