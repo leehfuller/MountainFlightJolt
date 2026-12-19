@@ -3,6 +3,7 @@ on: [push, pull_request, workflow_dispatch]
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-2022
@@ -22,7 +23,14 @@ jobs:
         if: runner.os == 'Linux'
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - name: Build
-        run: cmake --build build --config Release --parallel 3
+        shell: bash
+        run: |
+          set -o pipefail
+          cmake --build build --config Release --parallel 3 ${{ runner.os == 'Linux' && '-- -k' || '' }} 2>&1 | tee build.log
+      - name: Show the errors on the summary page
+        if: failure()
+        shell: bash
+        run: grep -E "error( C[0-9]+)?:|error LNK|undefined reference" build.log | sort -u | head -10 | sed 's|^|::error::|'
       - uses: actions/upload-artifact@v4
         with:
           name: MountainFlight-${{ matrix.os }}
