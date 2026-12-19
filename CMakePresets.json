@@ -1,0 +1,34 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "msvc",
+      "displayName": "Visual Studio 2026 (MSVC x64)",
+      "generator": "Visual Studio 18 2026",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug",
+      "displayName": "Debug",
+      "configurePreset": "msvc",
+      "configuration": "Debug",
+      "targets": "MountainFlight"
+    },
+    {
+      "name": "release",
+      "displayName": "Release",
+      "configurePreset": "msvc",
+      "configuration": "Release",
+      "targets": "MountainFlight"
+    }
+  ]
+}

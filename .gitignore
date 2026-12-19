@@ -1,0 +1,15 @@
+# Build output and downloaded libraries
+build/
+out/
+_deps/
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+
+# Editor files
+.vs/
+.idea/
+*.user
+.vscode/ipch/
+.vscode/*.log
+.DS_Store
