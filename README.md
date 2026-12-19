@@ -1,6 +1,6 @@
 # MountainFlight — raylib + Jolt Physics (C++20)
 
-A third-person planetary flight prototype. You fly a salvage ship, seen from behind, over a procedurally generated world: seas, coral islands, volcanoes, canyons, limestone towers, lakes, swamps, savanna, deserts, salt flats, autumn woods, mountains and polar ice. It has Jolt collision, clouds, an atmospheric transition and a curved planet seen from high up. The only picture file is `assets/hull.png`, the ship's plating.
+A third-person planetary flight prototype. You fly a salvage ship, seen from behind, around a whole round planet: seas, coral islands, volcanoes, canyons, limestone towers, lakes, swamps, savanna, deserts, salt flats, autumn woods, mountains and polar ice. You can fly from the treetops to orbit without a break. People in escape pods wait to be rescued, boulders roll down the slopes, and three Reapers, biomechanical alien interceptors, roam on their own. The only picture files are the platings of the ship and the Reaper in `assets/`.
 
 ## Windows (VS Code + Visual Studio 2026 compiler)
 
@@ -45,48 +45,51 @@ cmake --build build --parallel
 | Left Shift | Boost for the keyboard thrusters (245 to 1,500 m/s) |
 | V | Switch between the view from behind and the view from the bridge |
 | Tab | Re-create the world: a new, random one to explore |
-| T | Jump to upper atmosphere (demo shortcut) |
+| T | Go to orbit, 40 km up |
 | R | Return to the start of this world |
 | F1 | Toggle help |
 | F11 | Switch between borderless full screen (default) and a window |
 | Esc | Quit |
 
+Rescue people: follow the green mark to the beam of light, slow down below 170 m/s and pass within 110 m of the pod for about two seconds.
+
+The top map shows the whole planet with north at the top, and the dark half is where it is night. The map below it shows 12 km around the ship, with the nose pointing up. Red dots are Reapers and green dots are people to rescue.
+
 ## Technical notes
 
-- **raylib**: window, input, terrain mesh, planet mesh, mini map, cloud rendering, HUD.
-- **Jolt**: `HeightFieldShape` fixed terrain, dynamic sphere ship collider (12 m radius, so the nose can poke into a cliff), zero-gravity 60 Hz physics step, collision response. Controls set desired velocity (arcade flight model).
-- **Ship** (`src/ship_builder.h`): built in code from a reference picture, about 52,000 triangles. It casts a shadow on itself and on the ground, its engines glow with speed, and mountains can shade it.
-- **Camera** (`ChaseCamera` in `src/flight.h`): turns slightly later than the ship, moves back and widens with speed, and rises when the ground would hide the ship.
-- **Procedural world** (`src/world_shaders.h`): the graphics card generates everything at startup, and again from a new random seed when you press Tab. The first world is always the same one. A climate map sets heat, moisture, mountains and continents, with the equator in the middle and poles at the north and south edges. Land heights, rivers, dunes and mesas follow from it, and an erosion filter carves gullies. The region and feature maps then add the special landscapes: volcanoes with lava, canyons, limestone towers, wetlands and lakes, autumn woods, salt flats and painted hills. Icebergs and coral islands appear in cold and warm seas. The map has `16384x16384` heights at 4 m spacing (65.5 km) and repeats seamlessly.
-- **Plants** (`src/plants.h`): one possible tree per 8 m cell, chosen by climate: conifers, broadleaf trees, palms, bushes, acacias and cacti. They are real 3D shapes up to 1.7 km away and a painted canopy beyond. Grass is drawn blade by blade up to 170 m away.
-- **Sea**: flat at height 0, with waves, surf, sun glitter and polar ice. It is solid, so the ship skims along it.
-- **Level of detail**: the ground is a quadtree (CDLOD) with 2 m triangles near the ship and coarser ones further away, blended so that they do not pop.
-- **Tuning**: for slower graphics cards, lower `TREE_RANGE`, `LEAF_RANGE`, `GRASS_RANGE` and `FINEST_RANGE` in `src/terrain.cpp`. `PEAK_HEIGHT` in `src/world_shaders.h` sets the mountain height. The textures use about 1.5 GB of graphics memory, and up to about 2 GB while the world is being created.
-- **Mini map**: the whole world with north at the top. The same picture covers the planet seen from high up.
-- **Atmosphere**: sky gradient locked to the horizon, soft billboard clouds around 1500 m, and a fade from terrain to the spherical planet between about 2800 and 4800 m.
-- **Seam caveat**: This is a **visual prototype** with local flat collision geometry and a distant curved-planet representation, not a globally continuous spherical heightfield. On an eventual production implementation, use cube-sphere terrain patches, origin rebasing, and physics terrain streaming.
-- **Rendering limits**: no raymarched or volumetric clouds, only the ship casts a moving shadow, no physically based scattering.
+- **Planet** (`TerrainSystem`): a cube-sphere with a radius of 83.4 km, so one trip around it is 524 km. Six quadtrees of tiles are generated on the graphics card when you come near them, from noise in 3D, so there are no seams and no edges. The finest tiles have a height every 4 m. At most 900 tiles are kept.
+- **Precision**: positions are doubles with their origin in the middle of the planet. The scene is drawn relative to the camera, with a logarithmic depth buffer that covers a blade of grass and the whole globe at once. Jolt's origin follows the ship.
+- **Drawing the ground** (`PlanetRenderer`): CDLOD with 2 m triangles near the ship, blended so that they do not pop. Trees are real 3D shapes near the ship and a painted canopy beyond. Grass is drawn blade by blade.
+- **Air** (`AtmosphereRenderer`): scattering of sunlight in air with Rayleigh, dust and ozone, worked out on the graphics card every frame. The clouds are raymarched in a layer from 1500 to 3000 m and stop at whatever is in front of them. The sun stands still, so the planet has a day side, sunsets and a night side.
+- **Physics** (`PhysicsWorld`): Jolt at 60 Hz. The ground near the ship is made of `HeightFieldShape` tiles, built on another thread and removed behind the ship. Gravity points to the middle of the planet. The ship is a ball of 12 m radius without gravity, so its nose can poke into a cliff. The sea is solid.
+- **Things** (`WorldObjects`): boulders, crates and barrels roll and tumble. Rock spires and radio masts stand in the way. Impacts make dust and sparks, shake the view and cost speed.
+- **Reapers** (`ReaperPack`, `ReaperModel`): they wander around a region, climb over mountains, keep away from the ship and each other, and now and then fire plasma at the ground. They do not hunt the ship, and nothing can be destroyed. The shader has Fresnel iridescence, pulsing veins, an eye that brightens before a shot, breathing armour, and plasma that gathers between the blades.
+- **Tuning**: for slower graphics cards, lower `LEVEL_REACH` in `src/terrain_system.h` and the ranges at the top of `src/planet_renderer.cpp`. `PEAK_HEIGHT` in `src/world_shaders.h` sets the mountain height.
+- **Limits**: trees and grass have no collision. Only the ship casts an exact shadow; other things have a round one. Clouds cast no shadows on the ground.
 
 ## Source layout
 
-- `src/main.cpp`: window, input, physics, planet, clouds, sky and HUD.
-- `src/flight.h`: mouse flight controls, the chase camera and their tuning values.
-- `src/ship.cpp`, `src/ship.h`: draws the ship and its shadow.
-- `src/ship_builder.h`, `src/ship_shaders.h`: the ship's shape and materials.
-- `src/parallel.h`: spreads startup work over all processor cores.
+- `src/main.cpp`: the game loop, the keys, starting places and new worlds.
+- `src/hud.h`: instruments, maps and marks.
+- `src/flight_controller.h`: mouse flight controls, the chase camera and their tuning values.
+- `src/geometry.h`: the shape of the planet, double-precision vectors and local axes.
+- `src/terrain_system.*`, `src/world_shaders.h`: generate the planet tile by tile.
+- `src/planet_renderer.*`, `src/terrain_shaders.h`, `src/plants.h`: draw the ground, sea, trees and grass.
+- `src/atmosphere_renderer.*`, `src/sky_shaders.h`: air, sky, clouds and the final picture.
+- `src/physics_world.*`: everything solid.
+- `src/world_objects.*`, `src/props.h`: loose things, obstacles, dust and rescues.
+- `src/reaper.*`, `src/reaper_builder.h`: the Reapers.
+- `src/ship.*`, `src/ship_builder.h`, `src/ship_shaders.h`: the ship.
+- `src/scene_view.h`, `src/gpu.h`, `src/parallel.h`: helpers.
 - `assets/`: pictures, copied next to the program by the build.
-- `src/terrain.cpp`, `src/terrain.h`: runs the world generation, picks the level of detail and draws.
-- `src/world_shaders.h`: shaders that generate a world from a seed.
-- `src/terrain_shaders.h`: shaders that draw the ground, sea, trees and grass.
-- `src/plants.h`: tree and grass shapes.
 - `CMakeLists.txt`: version-pinned source dependency management.
 - `scripts/`: build launchers.
 - `.github/workflows/build.yml`: CI builds for Windows and Linux.
 
 ## Suggested next experiments
 
-1. Introduce `TerrainSystem`, `FlightController`, `PhysicsWorld`, `PlanetRenderer`, `AtmosphereRenderer` classes.
-2. Add a GPU-based atmospheric-scattering shader and depth-aware cloud layer.
-3. Replace coarse planet texture with a cube-sphere terrain LOD system.
-4. Add rolling/rotating rigid bodies, obstacles, terrain collision events and rescue targets.
-5. Add floating origin, double-precision orbital positioning and patch streaming.
+1. Let the Reapers hunt the ship, and give the ship a weapon and a hull that can fail.
+2. Add sound: engines, wind, impacts and the Reaper's charge.
+3. Give tree trunks near the ship collision.
+4. Let clouds cast shadows on the ground.
+5. Let the planet turn, for a changing time of day.

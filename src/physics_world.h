@@ -1,0 +1,61 @@
+// Everything solid, simulated by Jolt: the ship, the ground near it, and loose and fixed things.
+//
+// Jolt works with floats, so its coordinates are metres from an origin that follows the ship. Whenever the ship is a few
+// kilometres away from the origin, everything is shifted back. The ground comes and goes tile by tile.
+#pragma once
+#include "terrain_system.h"
+
+#include <memory>
+#include <vector>
+
+enum class Thing { Ship, Ground, Boulder, Crate, Barrel, Pod, Spire, Mast, Enemy };
+
+struct Pose {
+    Vec3d place;                      // The middle, in planet space.
+    Quaternion turn{0, 0, 0, 1};      // From the thing's own axes to planet space.
+};
+// Two things that have just hit each other.
+struct Impact {
+    Thing a, b;
+    Vec3d place;
+    Vector3 normal; // In planet space.
+    float speed;    // How fast they came together, in m/s.
+};
+
+class PhysicsWorld {
+public:
+    static constexpr double STEP = 1.0 / 60;
+    static constexpr float SHIP_RADIUS = 12.0f; // The collision ball. The engines just fit inside it; the nose sticks out.
+
+    explicit PhysicsWorld(const TerrainSystem& terrain); // Throws std::runtime_error on failure.
+    ~PhysicsWorld();
+    PhysicsWorld(const PhysicsWorld&) = delete;
+    PhysicsWorld& operator=(const PhysicsWorld&) = delete;
+
+    // Call once per frame: adds the ground that the ship is coming to and removes what it has left behind.
+    void stream(Vec3d velocity);
+    void settle(); // Waits until the ground around the ship is there.
+
+    void moveShip(Vec3d place);  // Puts it somewhere else, standing still.
+    void step(Vec3d velocity);   // One step of 1/60 s in which the ship tries to keep this velocity.
+    Vec3d ship() const;
+    Vec3d shipBetween(double t) const; // Between the last two steps, 0 to 1, for smooth drawing.
+
+    // Loose things fall towards the planet and roll. Spires and masts stand still. Enemies go where moveEnemy() says.
+    // size is the radius or half the height, whichever fits the shape. See props.h for the shapes.
+    int add(Thing thing, const Pose& pose, float size, int variant = 0);
+    void remove(int id);
+    Pose pose(int id, double t) const;
+    Vector3 velocityOf(int id) const;
+    void moveEnemy(int id, const Pose& pose);
+    bool groundReady(Vec3d place) const; // False where things would fall through, because the ground is not there yet.
+
+    std::vector<Impact> takeImpacts(); // Since the last call.
+    int rescues = 0;                   // How often the safety net in step() was needed.
+    int groundTiles() const;
+    Vec3d originNow() const;
+
+private:
+    struct Inside; // Keeps Jolt's headers out of the rest of the program.
+    std::unique_ptr<Inside> in;
+};

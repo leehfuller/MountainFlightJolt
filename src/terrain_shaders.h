@@ -1,32 +1,35 @@
 // GLSL that draws the world every frame: the ground and sea, trees, and grass.
 #pragma once
+#include "sky_shaders.h"
 #include "world_shaders.h"
 
-#define TERRAIN_GLSL_DRAW R"(
+// The ground and what grows on it, tile by tile. Goes after SCENE_GLSL.
+#define TERRAIN_GLSL_DRAW WORLD_GLSL_CLIMATE R"(
 uniform sampler2D heightMap;
 uniform sampler2D surfaceMap;
-uniform sampler2D climateMap;
-uniform sampler2D plantMap;
+uniform sampler2D coverMap;
 uniform sampler2D rockMap;
 uniform sampler2D soilMap;
 uniform sampler2D treeMap;
 uniform sampler2D grassMap;
 uniform sampler2D waterMap;
 uniform sampler2D foliageMap;
-uniform sampler2D regionMap;
-uniform sampler2D featureMap;
-uniform vec3 cameraPos;
-uniform vec3 sunDir;
-uniform vec3 hazeColor;
-uniform vec3 skyColor;
-uniform float opacity;
-uniform float time;
+uniform mat3 tileAxes;     // East, out and north of the tile's face along the axes of the scene.
+uniform vec3 tileOffset;   // The middle of the tile at sea level, relative to the camera.
+uniform vec2 tileMetres;   // The same place along the face, from 0 to REGION, for textures that repeat.
 uniform float treeRange;
+// A place on the tile relative to the camera. `level` turns from level axes at that place to the axes of the scene.
+vec3 placeOnTile(vec2 m, float h, out mat3 level, out vec3 planetUp) {
+    vec3 change, up = tileDirection(m, change);
+    level = tileAxes * levelAxes(up);
+    planetUp = toPlanet * (tileAxes * up);
+    return tileOffset + tileAxes * (change * RADIUS + up * h);
+}
 // Texture coordinates for a detail texture repeated `tiles` times per REGION.
 vec2 tiled(vec2 metres, float tiles) { return metres * (tiles / REGION); }
 // Turned by 26.6 degrees and sqrt(5) times finer. Mixed with unturned textures, it hides their repetition.
 vec2 turned(vec2 v) { return vec2(2.0 * v.x - v.y, v.x + 2.0 * v.y); }
-float groundHeight(vec2 metres) { return max(readHeight(heightMap, metres), 0.0); } // The sea is flat.
+float tileHeight(vec2 m) { return readHeight(textureLod(heightMap, heightUV(m, tileSize), 0.0).r); } // Below 0 is sea floor.
 vec3 unpackNormal(vec2 stored) { vec2 t = stored * 2.0 - 1.0; return normalize(vec3(t.x, sqrt(max(1.0 - dot(t, t), 0.001)), t.y)); }
 
 vec3 grassTint(float heat, float wet, float vary) {
@@ -46,65 +49,87 @@ vec3 treeTint(int kind, float heat, float vary, float autumn) {
     if (kind >= 5) return kind == 5 ? mix(vec3(0.105, 0.125, 0.040), vec3(0.185, 0.185, 0.070), vary) : vec3(0.115, 0.165, 0.075);
     return kind == 1 ? conifer : kind == 2 ? broad : kind == 3 ? palm : bush;
 }
-// Warm sun, blue sky, and a little light bounced off the ground. `shade` is how much sky is visible.
-vec3 lightOn(vec3 n, float direct, float shade) {
-    float fill = 0.75 + 0.5 * dot(n, normalize(vec3(-sunDir.x, 0.6, -sunDir.z))); // Keeps relief visible in shadow.
-    return vec3(1.95, 1.72, 1.38) * direct
-         + vec3(0.34, 0.46, 0.66) * (0.55 + 0.45 * n.y) * fill * shade
-         + vec3(0.16, 0.14, 0.11) * (0.8 - 0.5 * n.y) * shade;
-}
-vec4 finish(vec3 color, float dist) { // Tone curve and haze.
-    color = pow(1.0 - exp(-1.45 * color), vec3(1.0 / 1.45));
-    float haze = 1.0 - exp(-pow(dist / 9500.0, 2.0));
-    haze = max(haze, smoothstep(12500.0, 15800.0, dist));
-    return vec4(mix(color, hazeColor, haze), opacity);
-}
+// Light on a place whose sun stands in direction `sun`, measured from level.
+void lightPlace(vec3 p, vec3 sun) { lightAt(radiusAt(p), sun.y); }
 )"
 
 // ---------------------------------------------------------------------------------------------
 // Ground and sea
 // ---------------------------------------------------------------------------------------------
-static const char* const TERRAIN_VERTEX_SHADER = WORLD_GLSL_COMMON TERRAIN_GLSL_DRAW R"(
-in vec3 vertexPosition;       // Whole grid steps.
-uniform vec3 patchOrigin;     // x, z, and the grid spacing.
-uniform mat4 viewProjection;  // Relative to the camera, which keeps full precision far from the origin.
-uniform float lodRange;       // Distance covered by the finest level.
-uniform float lodSpacing;     // Grid spacing of the finest level.
-out vec3 worldPos;
+static const char* const TERRAIN_VERTEX_SHADER = WORLD_GLSL_COMMON SCENE_GLSL TERRAIN_GLSL_DRAW R"(
+in vec3 vertexPosition;       // Whole grid steps in x and z. y is 1 along the skirt that hides cracks between patches.
+uniform sampler2D parentHeightMap;
+uniform vec3 parentPlace;     // Middle of the parent tile relative to this one, and its size.
+uniform vec3 patchOrigin;     // First corner relative to the middle of the tile, and the grid spacing.
+uniform float patchReach;     // How far away this level is used.
+uniform float slideGrid;      // 0 for patches whose grid must stay as it is.
+uniform vec2 parentMix;       // How much of the parent to show at once, and how much more with distance.
+out vec3 worldPos;            // Relative to the camera.
+out vec3 flatPos;             // Along the face, with the height in y.
+out vec2 tilePos;
+out vec3 sunLevel, viewLevel; // Directions of the sun and the viewer in level axes.
+out vec3 planetUp;
+out vec3 sunShine, skyShine;
+out float toParent;
+float heightAt(vec2 m, float mixed) {
+    float own = tileHeight(m);
+    return mixed <= 0.0 ? own : mix(own, readHeight(textureLod(parentHeightMap, heightUV(m - parentPlace.xy, parentPlace.z), 0.0).r), mixed);
+}
 void main() {
     float spacing = patchOrigin.z;
-    vec2 metres = patchOrigin.xy + vertexPosition.xz * spacing;
-    // Slide every other vertex onto its neighbour before the next level takes over, so nothing pops or cracks.
-    float range = lodRange * spacing / lodSpacing;
-    float d = distance(vec3(metres.x, groundHeight(metres), metres.y), cameraPos);
-    metres -= mod(vertexPosition.xz, 2.0) * spacing * smoothstep(0.80, 0.98, d / range);
-    worldPos = vec3(metres.x, groundHeight(metres), metres.y);
+    vec2 m = patchOrigin.xy + vertexPosition.xz * spacing;
+    mat3 level;
+    // Slide every other vertex onto its neighbour, and take the heights of the parent tile, before the next level takes
+    // over. That way nothing pops.
+    float far = smoothstep(0.80, 0.98, length(placeOnTile(m, max(tileHeight(m), 0.0), level, planetUp)) / patchReach);
+    m -= mod(vertexPosition.xz, 2.0) * spacing * max(far, parentMix.x * step(0.001, parentMix.y)) * slideGrid;
+    toParent = clamp(parentMix.x + parentMix.y * far, 0.0, 1.0);
+    float raw = heightAt(m, toParent), h = max(raw, 0.0);
+    worldPos = placeOnTile(m, h, level, planetUp);
+    tilePos = m;
+    flatPos = vec3(tileMetres.x + m.x, h, tileMetres.y + m.y);
 
     // Real bumps for nearby rocks and waves.
-    d = distance(worldPos, cameraPos);
-    float near = 1.0 - smoothstep(500.0, 1400.0, d);
+    float near = 1.0 - smoothstep(500.0, 1400.0, length(worldPos));
     if (near > 0.0) {
-        float flatness = unpackNormal(textureLod(surfaceMap, mapUV(metres), 0.0).xy).y;
-        float raw = readHeight(heightMap, metres);
-        float rock = textureLod(rockMap, tiled(metres, 512.0), 2.0).b - 0.5;
-        worldPos.y += near * rock * 4.5 * (1.0 - smoothstep(0.70, 0.88, flatness)) * step(0.0, raw);
-        float swell = textureLod(waterMap, tiled(metres + vec2(time * 7.0, time * 3.0), 128.0), 2.0).b - 0.45;
-        worldPos.y += near * swell * 3.0 * smoothstep(1.0, 14.0, -raw) * smoothstep(0.12, 0.2, textureLod(climateMap, metres / PERIOD, 0.0).r);
+        float flatness = unpackNormal(textureLod(surfaceMap, surfaceUV(m, tileSize), 0.0).xy).y;
+        float rock = textureLod(rockMap, tiled(flatPos.xz, 512.0), 2.0).b - 0.5;
+        float bump = near * rock * 4.5 * (1.0 - smoothstep(0.70, 0.88, flatness)) * step(0.0, raw);
+        float swell = textureLod(waterMap, tiled(flatPos.xz + vec2(time * 7.0, time * 3.0), 128.0), 2.0).b - 0.45;
+        bump += near * swell * 3.0 * smoothstep(1.0, 14.0, -raw) * smoothstep(0.12, 0.2, climateAt(planetUp).r);
+        worldPos += level[1] * bump; flatPos.y += bump;
     }
-    gl_Position = viewProjection * vec4(worldPos - cameraPos, 1.0);
+    worldPos -= level[1] * vertexPosition.y * spacing * 3.0;
+    sunLevel = transpose(level) * sunDir;
+    viewLevel = -transpose(level) * worldPos;
+    lightPlace(worldPos, sunLevel);
+    sunShine = sunTint; skyShine = skyTint;
+    gl_Position = project(worldPos);
 }
 )";
 
-static const char* const TERRAIN_FRAGMENT_SHADER = WORLD_GLSL_COMMON TERRAIN_GLSL_DRAW R"(
+static const char* const TERRAIN_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL CLOUD_GLSL FINISH_GLSL TERRAIN_GLSL_DRAW R"(
 in vec3 worldPos;
+in vec3 flatPos;
+in vec2 tilePos;
+in vec3 sunLevel, viewLevel;
+in vec3 planetUp;
+in vec3 sunShine, skyShine;
+in float toParent;
 out vec4 finalColor;
+uniform sampler2D parentHeightMap;
+uniform sampler2D parentSurfaceMap;
+uniform vec3 parentPlace;
+uniform vec4 blobs[16];      // Rocks and other things that cast a round shadow: middle and radius.
+uniform int blobCount;
+vec3 sunHere;
 uniform sampler2D shipShadowMap;
 uniform mat4 shipShadow;     // From metres relative to the camera to the ship's shadow map.
 uniform float shipShadowOn;
 // The ship's own shadow. It softens and fades as the ship climbs.
 float shadowOfShip() {
     if (shipShadowOn <= 0.0) return 1.0;
-    vec3 s = (shipShadow * vec4(worldPos - cameraPos, 1.0)).xyz;
+    vec3 s = (shipShadow * vec4(worldPos, 1.0)).xyz;
     if (any(greaterThan(abs(s.xy), vec2(1.0))) || s.z < 0.0) return 1.0; // Outside, or between the ship and the sun.
     float blur = 0.004 + 0.00009 * s.z, hit = 0.0; // s.z is metres behind the ship.
     for (int i = 0; i < 16; ++i) {
@@ -114,15 +139,30 @@ float shadowOfShip() {
     return 1.0 - hit / 16.0 * shipShadowOn * (1.0 - smoothstep(150.0, 1100.0, s.z));
 }
 
+float shadowOfThings() {
+    float light = 1.0;
+    for (int i = 0; i < blobCount; ++i) {
+        vec3 to = blobs[i].xyz - worldPos; float t = dot(to, sunDir);
+        if (t < -blobs[i].w || t > 60.0 * blobs[i].w) continue;
+        light = min(light, smoothstep(0.72, 1.12 + 0.02 * max(t, 0.0) / blobs[i].w, length(to - sunDir * t) / blobs[i].w) + smoothstep(20.0, 60.0, t / blobs[i].w));
+    }
+    return light;
+}
+float shadowOfClouds(float h) {
+    if (h > 2000.0 || sunHere.y < 0.02) return 1.0;
+    vec3 q = planetUp * (PLANET + h) + toPlanet * sunDir * (2000.0 - h) / max(sunHere.y, 0.15);
+    return 1.0 - 0.72 * cloudBase(q, 0.25, 1.5);
+}
+
 // Projects a texture from three sides so that cliffs are not stretched. bump collects the world-space normal change.
 vec2 threeSided(sampler2D map, float tiles, vec3 weights, inout vec3 bump, float strength) {
-    vec4 x = texture(map, tiled(worldPos.zy, tiles)), y = texture(map, tiled(worldPos.xz, tiles)), z = texture(map, tiled(worldPos.xy, tiles));
+    vec4 x = texture(map, tiled(flatPos.zy, tiles)), y = texture(map, tiled(flatPos.xz, tiles)), z = texture(map, tiled(flatPos.xy, tiles));
     vec2 bx = x.xy * 2.0 - 1.0, by = y.xy * 2.0 - 1.0, bz = z.xy * 2.0 - 1.0;
     bump += strength * (weights.x * vec3(0.0, bx.y, bx.x) + weights.y * vec3(by.x, 0.0, by.y) + weights.z * vec3(bz.x, bz.y, 0.0));
     return x.ba * weights.x + y.ba * weights.y + z.ba * weights.z;
 }
 vec2 threeSidedTurned(sampler2D map, float tiles, vec3 weights, inout vec3 bump, float strength) {
-    vec4 x = texture(map, tiled(turned(worldPos.zy), tiles)), y = texture(map, tiled(turned(worldPos.xz), tiles)), z = texture(map, tiled(turned(worldPos.xy), tiles));
+    vec4 x = texture(map, tiled(turned(flatPos.zy), tiles)), y = texture(map, tiled(turned(flatPos.xz), tiles)), z = texture(map, tiled(turned(flatPos.xy), tiles));
     vec2 bx = turned(x.yx * 2.0 - 1.0).yx * 0.447, by = turned(y.yx * 2.0 - 1.0).yx * 0.447, bz = turned(z.yx * 2.0 - 1.0).yx * 0.447;
     bump += strength * (weights.x * vec3(0.0, bx.y, bx.x) + weights.y * vec3(by.x, 0.0, by.y) + weights.z * vec3(bz.x, bz.y, 0.0));
     return x.ba * weights.x + y.ba * weights.y + z.ba * weights.z;
@@ -131,15 +171,15 @@ vec3 flatBump(vec4 t) { return vec3(t.x * 2.0 - 1.0, 0.0, t.y * 2.0 - 1.0); }
 
 // The shadows of nearby trees, which stand where plantPosition() puts them.
 float treeShadow(vec2 metres) {
-    vec2 away = -normalize(sunDir.xz);
-    ivec2 centre = ivec2(floor((metres - away * 6.0) / PLANT_CELL));
+    vec2 away = -normalize(sunHere.xz + 1e-5);
+    ivec2 centre = ivec2(floor((metres - away * 6.0 + 0.5 * tileSize) / PLANT_CELL));
     float light = 1.0;
     for (int z = -1; z <= 1; ++z) for (int x = -1; x <= 1; ++x) {
         ivec2 cell = centre + ivec2(x, z);
-        vec4 plant = texelFetch(plantMap, cell & (PLANT_GRID - 1), 0);
+        vec4 plant = texelFetch(coverMap, cell + ivec2(COVER_BORDER), 0);
         int kind = int(plant.r * 8.0 + 0.5);
         if (kind == 0) continue;
-        float size = kind == 4 ? 0.35 : kind == 6 ? 0.45 : 0.65 + 0.6 * plant.g;
+        float size = kind == 4 ? 0.35 : kind == 6 ? 0.45 : 0.65 + 0.6 * plantLuck(cell, 341u).x;
         vec2 q = metres - plantPosition(cell);
         float reach = 13.0 * size, t = clamp(dot(q, away) / reach, 0.0, 1.0);
         float radius = (kind == 1 ? 3.4 * (1.0 - 0.8 * t) : kind == 3 ? 1.0 + 2.2 * t : kind == 5 ? 0.6 + 4.6 * smoothstep(0.35, 0.75, t) : kind == 6 ? 1.0 : 3.0 + 1.6 * t * (1.0 - t) * 4.0) * size;
@@ -149,29 +189,29 @@ float treeShadow(vec2 metres) {
 }
 
 vec3 sea(float depth, float heat, float dist, vec4 surface, vec4 region) {
-    vec2 m = worldPos.xz;
+    vec2 m = flatPos.xz;
     vec4 a = texture(waterMap, tiled(m + time * vec2(7.0, 3.0), 128.0)), w = texture(waterMap, tiled(turned(m.yx - time * vec2(5.0, 2.0)), 23.0)), b = texture(waterMap, tiled(turned(m + time * vec2(-3.0, 4.0)), 190.0));
     vec4 c = texture(waterMap, tiled(m + time * vec2(-1.2, 1.7), 2048.0));
     float calm = smoothstep(0.0, 10.0, depth) * 0.7 + 0.3;
     vec3 n = normalize(vec3(0.0, 1.0, 0.0) + calm * (flatBump(a) * 0.35 + flatBump(w) * 0.35 + flatBump(b) * 0.45 + flatBump(c) * 0.35));
-    vec3 view = normalize(cameraPos - worldPos);
+    vec3 view = normalize(viewLevel);
 
     // Sand shows through shallow water, and dark mud in lakes and swamps.
     vec3 bed = mix(vec3(0.50, 0.44, 0.32), vec3(0.085, 0.095, 0.060), smoothstep(0.05, 0.4, region.a)) * exp(-depth * vec3(0.42, 0.13, 0.11));
     vec3 deep = mix(vec3(0.010, 0.045, 0.075), vec3(0.012, 0.095, 0.105), smoothstep(0.4, 0.75, heat)) * (1.0 - exp(-depth * 0.16));
     deep = mix(deep, vec3(0.040, 0.062, 0.030) * (1.0 - exp(-depth * 0.5)), region.a * 0.85); // Murky swamps and lakes.
-    vec3 color = (bed * 1.3 + deep * 1.6) * (0.35 + 0.65 * surface.z);
+    vec3 color = (bed * 1.3 + deep * 1.6) * (skyTint * 0.75 + sunTint * 0.36 * surface.z);
     float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 5.0);
     vec3 up = reflect(-view, n);
-    color = mix(color, mix(hazeColor, skyColor, clamp(up.y * 1.6, 0.0, 1.0)) * 0.80, min(fresnel, 0.75));
-    float gloss = mix(260.0, 60.0, smoothstep(200.0, 5000.0, dist));
-    color += vec3(1.9, 1.6, 1.2) * pow(clamp(dot(up, sunDir), 0.0, 1.0), gloss) * surface.z;
+    color = mix(color, skyTint * mix(vec3(1.97, 1.70, 1.32), vec3(0.44, 0.75, 0.92), clamp(up.y * 1.6, 0.0, 1.0)) * 0.80, min(fresnel, 0.75));
+    float gloss = mix(120.0, 45.0, smoothstep(200.0, 5000.0, dist));
+    color += sunTint * 0.55 * pow(clamp(dot(up, sunHere), 0.0, 1.0), gloss) * surface.z;
 
     // Surf rolls in over the shallows, and a few whitecaps break further out.
     float surf = smoothstep(0.35, 1.0, sin(depth * 2.6 + time * 0.9 + a.a * 7.0)) * smoothstep(3.2, 0.3, depth) + smoothstep(0.5, 0.0, depth);
     surf *= 1.0 - 0.9 * smoothstep(0.1, 0.5, region.a); // Lakes and swamps are calm.
     float caps = smoothstep(0.66, 0.80, a.b * 0.5 + b.b * 0.55) * smoothstep(4.0, 20.0, depth) * 0.5;
-    color = mix(color, vec3(0.82, 0.88, 0.90) * (0.4 + 0.6 * surface.z), clamp(surf * smoothstep(0.30, 0.62, c.b * 0.6 + b.b * 0.5) + caps * c.b, 0.0, 0.9));
+    color = mix(color, vec3(0.82, 0.88, 0.90) * (skyTint * 0.85 + sunTint * 0.34 * surface.z), clamp(surf * smoothstep(0.30, 0.62, c.b * 0.6 + b.b * 0.5) + caps * c.b, 0.0, 0.9));
 
     // Polar seas freeze into floes.
     float ice = smoothstep(0.17, 0.12, heat + 0.10 * (texture(waterMap, tiled(m, 24.0)).b - 0.5));
@@ -180,13 +220,13 @@ vec3 sea(float depth, float heat, float dist, vec4 surface, vec4 region) {
         float solid = smoothstep(0.02, 0.06, ice - 0.62 + floes * 0.9);
         vec4 snow = texture(soilMap, tiled(m, 512.0));
         vec3 sn = normalize(vec3(0.0, 1.0, 0.0) + flatBump(snow) * 0.5);
-        color = mix(color, vec3(0.74, 0.82, 0.90) * lightOn(sn, max(dot(sn, sunDir), 0.0) * surface.z, 1.0) * (0.85 + 0.3 * snow.b), solid * step(0.001, ice));
+        color = mix(color, vec3(0.74, 0.82, 0.90) * lightOn(sn, sunHere, max(dot(sn, sunHere), 0.0) * surface.z, 1.0) * (0.85 + 0.3 * snow.b), solid * step(0.001, ice));
     }
     return color;
 }
 
 vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 feature) {
-    vec2 m = worldPos.xz;
+    vec2 m = flatPos.xz;
     vec3 n = unpackNormal(surface.xy);
     float sunlight = surface.z, open = surface.w, flatness = n.y, wet = climate.g;
     vec3 weights = pow(abs(n), vec3(4.0));
@@ -201,7 +241,7 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     vec4 soilNear = texture(soilMap, tiled(m, 2730.0)), soilFar = texture(soilMap, tiled(m.yx, 341.0));
     vec4 blade = texture(grassMap, tiled(m, 6553.0)), bladeWide = texture(grassMap, tiled(m.yx, 1300.0));
     float wide = texture(soilMap, tiled(m, 21.0)).a, middle = texture(soilMap, tiled(m, 170.0)).a;
-    vec4 plants = texture(plantMap, m / PERIOD);
+    vec4 plants = texture(coverMap, coverUV(tilePos)); feature.r = plants.g;
 
     float heat = climate.r - h * LAPSE;
     float vary = (middle - 0.47) + (soilFar.b - 0.4) * 0.5;
@@ -257,7 +297,7 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     color = mix(color, vec3(0.085, 0.070, 0.040) * (0.6 + soilNear.b), plants.a * 0.55 * (1.0 - far));
     float canopy = far * smoothstep(0.22, 0.42, plants.a + (tree.b - 0.6) * 0.5);
     float shadow = 1.0;
-    if (dist < 1300.0) shadow = mix(treeShadow(m), 1.0, smoothstep(800.0, 1300.0, dist));
+    if (dist < 1300.0) shadow = mix(tileSize < 1500.0 ? treeShadow(tilePos) : 1.0, 1.0, smoothstep(800.0, 1300.0, dist));
     shadow = min(shadow, mix(1.0, 1.0 - 0.55 * plants.a, smoothstep(800.0, 1300.0, dist) * (1.0 - far)));
 
     float rocky = 1.0 - smoothstep(0.70, 0.79, flatness + edge);
@@ -274,8 +314,8 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     vec3 bumped = normalize(n + bump);
     float cavity = mix(mix(1.0, 0.62 + 0.76 * rock.x, rocky), 0.75 + 0.5 * tree.b, canopy);
     float shade = open * mix(cavity, 1.0, snow);
-    float direct = clamp(dot(bumped, sunDir), 0.0, 1.0) * sunlight * shadow;
-    color *= lightOn(bumped, direct, shade * (0.55 + 0.45 * shadow));
+    float direct = clamp(dot(bumped, sunHere), 0.0, 1.0) * sunlight * shadow;
+    color *= lightOn(bumped, sunHere, direct, shade * (0.55 + 0.45 * shadow));
     if (feature.r > 0.02) { // Lava: dark plates drifting on a glowing melt, with a hot edge on the rock beside it.
         float drift = time * 0.6;
         vec4 plates = texture(treeMap, tiled(m + vec2(drift, -drift * 0.6), 190.0)), finer = texture(treeMap, tiled(turned(m) + vec2(-drift, drift), 420.0));
@@ -287,35 +327,35 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
 }
 
 void main() {
-    float dist = distance(worldPos, cameraPos);
-    vec2 uv = mapUV(worldPos.xz);
-    float h = readHeight(heightMap, worldPos.xz);
-    vec4 surface = texture(surfaceMap, uv), climate = texture(climateMap, worldPos.xz / PERIOD);
-    vec4 region = texture(regionMap, worldPos.xz / PERIOD), feature = texture(featureMap, worldPos.xz / PERIOD);
-    if (dist < 3200.0) { // The surface map is coarser than the heights, so take nearby slopes from the heights.
-        vec2 e = vec2(STEP, 0.0), m = worldPos.xz;
-        vec3 n = normalize(vec3(groundHeight(m - e) - groundHeight(m + e), 2.0 * STEP, groundHeight(m - e.yx) - groundHeight(m + e.yx)));
-        surface.xy = mix(n.xz * 0.5 + 0.5, surface.xy, smoothstep(1800.0, 3200.0, dist));
+    sunHere = normalize(sunLevel); sunTint = sunShine; skyTint = skyShine;
+    float dist = length(worldPos);
+    vec3 up = normalize(planetUp);
+    vec2 parentPos = tilePos - parentPlace.xy;
+    float h = readHeight(texture(heightMap, heightUV(tilePos, tileSize)).r);
+    vec4 surface = texture(surfaceMap, surfaceUV(tilePos, tileSize));
+    if (toParent > 0.01) {
+        h = mix(h, readHeight(texture(parentHeightMap, heightUV(parentPos, parentPlace.z)).r), toParent);
+        surface = mix(surface, texture(parentSurfaceMap, surfaceUV(parentPos, parentPlace.z)), toParent);
     }
-    surface.z *= shadowOfShip();
+    vec4 climate = climateAt(up), region = regionAt(up), feature = featureAt(up);
+    surface.z *= shadowOfShip() * shadowOfThings() * shadowOfClouds(max(h, 0.0));
     vec3 color;
     if (h < 0.0) color = sea(-h, climate.r, dist, surface, region);
     else color = land(h, climate, dist, surface, region, feature);
-    finalColor = finish(color, dist);
+    finalColor = finish(color, worldPos);
 }
 )";
 
 // ---------------------------------------------------------------------------------------------
 // Trees: one instance per plant cell of a tile. Cells without the right kind of plant draw nothing.
 // ---------------------------------------------------------------------------------------------
-static const char* const TREE_VERTEX_SHADER = WORLD_GLSL_COMMON TERRAIN_GLSL_DRAW R"(
+static const char* const TREE_VERTEX_SHADER = WORLD_GLSL_COMMON SCENE_GLSL TERRAIN_GLSL_DRAW R"(
 in vec3 vertexPosition;
 in vec2 vertexTexCoord;
 in vec3 vertexNormal;
 in vec4 vertexColor;         // Shading inside the crown, how far it sways, unused, 1 for leaves and 0 for wood.
-uniform mat4 viewProjection;
-uniform ivec2 tileCell;      // First plant cell of the tile, not wrapped.
-uniform int tileCells;
+uniform ivec2 squareCell;    // First plant cell of a square of the tile.
+uniform int squareCells;
 uniform int kind;
 uniform vec2 distances;      // This shape is used between these distances.
 out vec3 worldPos;
@@ -324,46 +364,50 @@ out vec2 uv;
 out vec4 look;               // Shading, leaf, random value, snow.
 flat out float autumn;
 flat out vec4 site;          // Sunlight, open sky, heat, random value.
+flat out vec3 sunLevel, sunShine, skyShine;
 void main() {
-    ivec2 cell = tileCell + ivec2(gl_InstanceID % tileCells, gl_InstanceID / tileCells);
-    vec4 plant = texelFetch(plantMap, cell & (PLANT_GRID - 1), 0);
+    ivec2 cell = squareCell + ivec2(gl_InstanceID % squareCells, gl_InstanceID / squareCells);
+    vec4 plant = texelFetch(coverMap, cell + ivec2(COVER_BORDER), 0);
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0); // Outside the screen.
     if (int(plant.r * 8.0 + 0.5) != kind) return;
-    vec2 metres = plantPosition(cell);
-    vec3 base = vec3(metres.x, groundHeight(metres), metres.y);
-    vec2 r = hash2(cell & (PLANT_GRID - 1), 501u);
-    float d = distance(base, cameraPos) * (0.88 + 0.24 * r.x); // Every tree changes shape at its own distance.
+    vec2 m = plantPosition(cell), metres = tileMetres + m;
+    mat3 level; vec3 planetUp; float h = max(tileHeight(m), 0.0);
+    vec3 base = placeOnTile(m, h, level, planetUp);
+    vec2 r = plantLuck(cell, 501u);
+    float d = length(base) * (0.88 + 0.24 * r.x); // Every tree changes shape at its own distance.
     if (d < distances.x || d >= distances.y) return;
 
-    float size = (0.65 + 0.6 * plant.g) * (1.0 - smoothstep(treeRange * 0.75, treeRange, d));
+    float tall = plantLuck(cell, 341u).x, size = (0.65 + 0.6 * tall) * (1.0 - smoothstep(treeRange * 0.75, treeRange, d));
     float turn = r.y * 6.2831853, c = cos(turn), s = sin(turn);
     mat2 spin = mat2(c, s, -s, c);
     vec3 p = vertexPosition * size;
     p.xz = spin * p.xz * (0.9 + 0.3 * r.x);
     p.xz += vertexColor.g * size * 0.22 * vec2(sin(time * 1.7 + metres.x * 0.05 + p.y), cos(time * 1.3 + metres.y * 0.05)); // Wind.
-    worldPos = base + p - vec3(0.0, 0.35 + d * 0.0006, 0.0);
+    worldPos = base + level * (p - vec3(0.0, 0.35 + d * 0.0006, 0.0));
     normal = vec3(0.0, vertexNormal.y, 0.0); normal.xz = spin * vertexNormal.xz;
     uv = vertexTexCoord;
-    vec4 surface = textureLod(surfaceMap, mapUV(metres), 0.0);
-    float heat = textureLod(climateMap, metres / PERIOD, 0.0).r - base.y * LAPSE;
+    vec4 surface = textureLod(surfaceMap, surfaceUV(m, tileSize), 0.0);
+    float heat = climateAt(planetUp).r - h * LAPSE;
     site = vec4(surface.z, surface.w, heat, r.x);
-    autumn = textureLod(featureMap, metres / PERIOD, 0.0).g;
-    look = vec4(vertexColor.r, vertexColor.a, plant.g, smoothstep(0.26, 0.17, heat));
-    gl_Position = viewProjection * vec4(worldPos - cameraPos, 1.0);
+    autumn = featureAt(planetUp).g;
+    sunLevel = transpose(level) * sunDir; lightPlace(base, sunLevel); sunShine = sunTint; skyShine = skyTint;
+    look = vec4(vertexColor.r, vertexColor.a, tall, smoothstep(0.26, 0.17, heat));
+    gl_Position = project(worldPos);
 }
 )";
-static const char* const TREE_FRAGMENT_SHADER = WORLD_GLSL_COMMON TERRAIN_GLSL_DRAW R"(
+static const char* const TREE_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL FINISH_GLSL TERRAIN_GLSL_DRAW R"(
 in vec3 worldPos;
 in vec3 normal;
 in vec2 uv;
 in vec4 look;
 flat in vec4 site;
+flat in vec3 sunLevel, sunShine, skyShine;
 flat in float autumn;
 uniform int kind;
 uniform int solid;           // 1 for the simple distant shapes, which have no leaf pictures.
 out vec4 finalColor;
 void main() {
-    float dist = distance(worldPos, cameraPos);
+    float dist = length(worldPos); sunTint = sunShine; skyTint = skyShine;
     vec3 n = normalize(normal), color; float shade = look.x;
     if (look.y < 0.5) color = kind == 3 ? vec3(0.24, 0.19, 0.13) : vec3(0.13, 0.10, 0.075);
     else {
@@ -379,61 +423,62 @@ void main() {
         }
         color = mix(color, vec3(0.78, 0.83, 0.90), look.w * smoothstep(0.15, 0.7, n.y) * 0.85);
     }
-    float facing = dot(n, sunDir);
+    float facing = dot(n, sunLevel);
     float direct = (clamp(facing * 0.75 + 0.25, 0.0, 1.0) + 0.18 * clamp(-facing, 0.0, 1.0) * look.y) * site.x * (0.35 + 0.65 * shade);
-    finalColor = finish(color * lightOn(n, direct, site.y * shade), dist);
+    finalColor = finish(color * lightOn(n, sunLevel, direct, site.y * shade), worldPos);
 }
 )";
 
 // ---------------------------------------------------------------------------------------------
 // Grass: one tuft per half metre close to the viewer
 // ---------------------------------------------------------------------------------------------
-static const char* const GRASS_VERTEX_SHADER = WORLD_GLSL_COMMON TERRAIN_GLSL_DRAW R"(
+static const char* const GRASS_VERTEX_SHADER = WORLD_GLSL_COMMON SCENE_GLSL TERRAIN_GLSL_DRAW R"(
 in vec3 vertexPosition;       // x, height along the blade 0 to 1, z
 in vec2 vertexTexCoord;       // Random values for this blade.
-uniform mat4 viewProjection;
-uniform ivec2 tileCell;
-uniform int tileCells;
+uniform ivec2 squareCell;     // First tuft of a square of the tile.
+uniform int squareCells;
 uniform float grassRange;
 uniform float grassSpacing;
 out vec3 worldPos;
 out vec3 color;
 flat out vec2 site;
 void main() {
-    ivec2 cell = tileCell + ivec2(gl_InstanceID % tileCells, gl_InstanceID / tileCells);
-    int wrap = int(PERIOD / grassSpacing) - 1;
-    vec2 r = hash2(cell & wrap, 601u), r2 = hash2(cell & wrap, 611u);
-    vec2 metres = (vec2(cell) + r) * grassSpacing;
+    ivec2 cell = squareCell + ivec2(gl_InstanceID % squareCells, gl_InstanceID / squareCells);
+    ivec2 anywhere = cell + tileCell * int(PLANT_CELL / grassSpacing);
+    vec2 r = hash2(anywhere, 601u + uint(tileFace)), r2 = hash2(anywhere, 611u + uint(tileFace));
+    vec2 m = (vec2(cell) + r) * grassSpacing - 0.5 * tileSize, metres = tileMetres + m;
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
-    vec4 plants = textureLod(plantMap, metres / PERIOD, 0.0);
-    vec3 base = vec3(metres.x, groundHeight(metres), metres.y);
-    float d = distance(base, cameraPos);
+    vec4 plants = textureLod(coverMap, coverUV(m), 0.0);
+    mat3 level; vec3 planetUp; float h = max(tileHeight(m), 0.0);
+    vec3 base = placeOnTile(m, h, level, planetUp);
+    float d = length(base);
     float tall = 1.0 - smoothstep(grassRange * 0.55, grassRange, d);
     if (tall <= 0.0 || plants.b * 1.25 < r2.x + 0.15) return;
 
-    vec4 climate = textureLod(climateMap, metres / PERIOD, 0.0);
+    vec4 climate = climateAt(planetUp);
     float clump = wrapNoise(metres / 4.0, 8192, 621u), field = wrapNoise(metres / 32.0, 1024, 622u);
     float height = (0.35 + 0.75 * clump + 0.35 * r2.y) * mix(1.25, 0.85, climate.g) * tall;
     float turn = r2.y * 6.2831853, c = cos(turn), s = sin(turn), up = vertexPosition.y;
     vec2 side = mat2(c, s, -s, c) * vertexPosition.xz;
     float gust = sin(time * 2.1 + metres.x * 0.11 + metres.y * 0.07) * 0.5 + sin(time * 3.7 + metres.y * 0.31) * 0.2;
     vec2 lean = (side * 0.5 + vec2(0.22, 0.14) * (0.5 + gust)) * up * up * height;
-    worldPos = base + vec3(side.x + lean.x, up * height - 0.04, side.y + lean.y);
+    worldPos = base + level * vec3(side.x + lean.x, up * height - 0.04, side.y + lean.y);
 
-    vec4 surface = textureLod(surfaceMap, mapUV(metres), 0.0);
+    vec4 surface = textureLod(surfaceMap, surfaceUV(m, tileSize), 0.0);
+    vec3 sun = transpose(level) * sunDir; lightPlace(base, sun);
     vec3 n = unpackNormal(surface.xy);
-    color = grassTint(climate.r - base.y * LAPSE, climate.g + (field - 0.5) * 0.25, clamp(0.25 + 0.5 * clump + 0.35 * (vertexTexCoord.x - 0.5) + 0.25 * up, 0.0, 1.0)) * (0.45 + 0.75 * up);
+    color = grassTint(climate.r - h * LAPSE, climate.g + (field - 0.5) * 0.25, clamp(0.25 + 0.5 * clump + 0.35 * (vertexTexCoord.x - 0.5) + 0.25 * up, 0.0, 1.0)) * (0.45 + 0.75 * up);
     // Patches of wild flowers on lush ground.
     if (up > 0.9 && vertexTexCoord.y > 0.55 && field > 0.62 && climate.g > 0.45 && r2.x < 0.35)
         color = r.x < 0.4 ? vec3(0.75, 0.62, 0.10) : r.x < 0.7 ? vec3(0.75, 0.72, 0.70) : vec3(0.42, 0.16, 0.48);
     float shadow = 1.0 - 0.5 * plants.a;
-    color *= lightOn(normalize(n + vec3(0.0, 0.5, 0.0)), clamp(dot(n, sunDir) * 0.8 + 0.2, 0.0, 1.0) * surface.z * shadow, surface.w);
-    gl_Position = viewProjection * vec4(worldPos - cameraPos, 1.0);
+    color *= lightOn(normalize(n + vec3(0.0, 0.5, 0.0)), sun, clamp(dot(n, sun) * 0.8 + 0.2, 0.0, 1.0) * surface.z * shadow, surface.w);
+    gl_Position = project(worldPos);
 }
 )";
-static const char* const GRASS_FRAGMENT_SHADER = WORLD_GLSL_COMMON TERRAIN_GLSL_DRAW R"(
+static const char* const GRASS_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL FINISH_GLSL R"(
 in vec3 worldPos;
 in vec3 color;
 out vec4 finalColor;
-void main() { finalColor = finish(color, distance(worldPos, cameraPos)); }
+void main() { finalColor = finish(color, worldPos); }
 )";

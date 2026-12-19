@@ -2,12 +2,11 @@
 #pragma once
 #include "terrain_shaders.h"
 
-static const char* const SHIP_VERTEX_SHADER = WORLD_GLSL_COMMON R"(
+static const char* const SHIP_VERTEX_SHADER = WORLD_GLSL_COMMON SCENE_GLSL R"(
 in vec3 vertexPosition;
 in vec2 vertexTexCoord;
 in vec3 vertexNormal;
 in vec4 vertexColor;        // Open sky, random value, markings, material.
-uniform mat4 viewProjection;
 uniform mat4 axes;
 uniform vec3 offset;        // Ship position relative to the camera.
 uniform float thrust;
@@ -23,11 +22,11 @@ void main() {
     normal = mat3(axes) * vertexNormal;
     uv = vertexTexCoord;
     look = vertexColor;
-    gl_Position = viewProjection * vec4(turnedPos + offset, 1.0);
+    gl_Position = project(turnedPos + offset);
 }
 )";
 
-static const char* const SHIP_FRAGMENT_SHADER = WORLD_GLSL_COMMON TERRAIN_GLSL_DRAW R"(
+static const char* const SHIP_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL FINISH_GLSL R"(
 in vec3 local;
 in vec3 turnedPos;
 in vec3 normal;
@@ -54,6 +53,7 @@ float selfShadow(vec3 n) {
     return lit / 9.0;
 }
 void main() {
+    lightAt(radiusAt(offset), dot(upAt(offset), sunDir));
     int material = int(look.a * 12.0 + 0.5);
     vec3 view = -normalize(turnedPos + offset), n = normalize(normal);
     if (dot(n, view) < 0.0) n = -n;
@@ -61,7 +61,7 @@ void main() {
     if (material == 12) { // Exhaust: brightest at the nozzle and in the middle of the flame.
         float core = 0.22 + 0.78 * pow(abs(dot(n, view)), 1.5), away = 1.0 - uv.x;
         float flicker = 0.85 + 0.15 * sin(time * 47.0 + uv.x * 19.0) * sin(time * 31.0 - uv.x * 7.0);
-        finalColor = vec4(mix(teal, vec3(0.8, 1.5, 1.5), core * away) * core * away * away * flicker * (0.12 + 0.34 * thrust), 1.0);
+        finalColor = finishGlow(mix(teal, vec3(0.8, 1.5, 1.5), core * away) * core * away * away * flicker * (0.25 + 0.85 * thrust), turnedPos + offset);
         return;
     }
 
@@ -120,13 +120,13 @@ void main() {
     float lit = sunlight * selfShadow(n), open = look.r * look.r;
     vec3 middle = normalize(view + sunDir), bounced = reflect(-view, n);
     float facing = max(dot(n, sunDir), 0.0);
-    vec3 light = lightOn(n, facing * lit, open) + vec3(0.20, 0.24, 0.30) * open; // Extra sky light keeps the shaded stern readable.
+    vec3 light = lightOn(n, sunDir, facing * lit, open) + skyTint * 0.5 * open; // Extra sky light keeps the shaded stern readable.
     float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(n, view), 0.0), 5.0);
-    vec3 around = mix(vec3(0.16, 0.17, 0.14), mix(hazeColor, skyColor, clamp(bounced.y * 1.4, 0.0, 1.0)), smoothstep(-0.25, 0.10, bounced.y));
+    vec3 around = skyTint * mix(vec3(0.47, 0.37, 0.21), mix(vec3(1.97, 1.70, 1.32), vec3(0.44, 0.75, 0.92), clamp(bounced.y * 1.4, 0.0, 1.0)), smoothstep(-0.25, 0.10, bounced.y));
     vec3 result = color * light * (1.0 - metal * 0.4);
     result += around * open * (metal * 0.45 * (material == 6 ? vec3(0.6) : color * 1.8) + fresnel * (material == 6 ? 0.8 : 0.22));
-    result += vec3(1.9, 1.6, 1.2) * pow(max(dot(n, middle), 0.0), gloss) * gloss / 60.0 * lit * facing * (0.08 + 0.5 * metal);
-    finalColor = vec4(finish(result + glow, 0.0).rgb, 1.0);
+    result += sunTint * pow(max(dot(n, middle), 0.0), gloss) * gloss / 60.0 * lit * facing * (0.08 + 0.5 * metal);
+    finalColor = finish(result + glow, turnedPos + offset);
 }
 )";
 

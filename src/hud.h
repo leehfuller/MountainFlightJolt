@@ -1,0 +1,188 @@
+// The instruments: flight data, the mini map of the planet, the map of the surroundings, and marks for what matters.
+#pragma once
+#include "flight_controller.h"
+#include "reaper.h"
+#include "rlgl.h"
+#include "world_objects.h"
+
+#include <string>
+
+class Hud {
+public:
+    struct State {
+        const SceneView& view;
+        const FlightController& flight;
+        const WorldObjects& objects;
+        const std::vector<Reaper>& reapers;
+        Texture2D map;
+        Vec3d ship;
+        float shipSpeed;
+        bool help, boosted;
+    };
+    void say(std::string text, Color color) { message = std::move(text); messageColor = color; messageTime = 4; }
+
+    void draw(const State& s, float dt) {
+        // Laid out for a 900-pixel-high window and scaled up on larger screens.
+        scale = std::max(float(s.view.height) / 900.0f, 1.0f);
+        width = int(float(s.view.width) / scale);
+        height = int(float(s.view.height) / scale);
+        BeginMode2D({{0, 0}, {0, 0}, 0.0f, scale});
+        marks(s);
+        aim(s);
+        instruments(s);
+        planetMap(s, width - PLANET_WIDTH - 19, 19);
+        nearbyMap(s, width - NEARBY_SIZE - 19, 19 + PLANET_WIDTH / 2 + 12);
+        if (s.help) help();
+        if ((messageTime -= dt) > 0) centred(message, height / 4, 26, Fade(messageColor, std::min(messageTime, 1.0f)));
+        EndMode2D();
+    }
+
+private:
+    static constexpr Color BRIGHT{143, 244, 219, 225}, ENEMY{255, 48, 40, 255}, RESCUE{70, 255, 170, 255}, PANEL{5, 15, 24, 165};
+    static constexpr int PLANET_WIDTH = 320, NEARBY_SIZE = 190;
+    static constexpr double NEARBY_REACH = 12000; // Metres from the ship to the edge of the second map.
+    float scale = 1, messageTime = 0;
+    int width = 0, height = 0;
+    std::string message;
+    Color messageColor = WHITE;
+
+    void centred(const std::string& text, int y, int size, Color color) const { DrawText(text.c_str(), (width - MeasureText(text.c_str(), size)) / 2, y, size, color); }
+    static const char* distance(double metres) { return metres < 1000 ? TextFormat("%.0f m", metres) : TextFormat("%.1f km", metres / 1000); }
+
+    void aim(const State& s) const {
+        Vector2 p;
+        if (!s.view.onScreen(Vector3Add(s.view.relative(s.ship), Vector3Scale(s.flight.forward(), 3000)), p)) return;
+        const int x = int(p.x / scale), y = int(p.y / scale);
+        DrawLine(x - 16, y, x - 5, y, BRIGHT);
+        DrawLine(x + 5, y, x + 16, y, BRIGHT);
+        DrawLine(x, y - 15, x, y - 6, BRIGHT);
+        DrawCircleLines(x, y, 23, Fade(BRIGHT, 0.35f));
+    }
+    void instruments(const State& s) const {
+        DrawRectangle(15, 15, 430, 184, PANEL);
+        DrawText("MOUNTAIN FLIGHT  /  JOLT + RAYLIB", 27, 25, 20, BRIGHT);
+        const double altitude = altitudeOf(s.ship);
+        const char* lines[] = {altitude < 20000 ? "ALTITUDE  %6.0f m" : "ALTITUDE  %6.1f km", "HEADING   %6.0f deg", "PITCH     %+6.1f deg", "BANK      %+6.1f deg", "SPEED     %6.0f m/s", "RESCUED   %6.0f"};
+        const double values[] = {altitude < 20000 ? altitude : altitude / 1000, s.flight.heading(), s.flight.pitch * RAD2DEG, s.flight.roll * RAD2DEG, s.flight.speed, double(s.objects.rescued())};
+        for (int i = 0; i < 6; ++i) DrawText(TextFormat(lines[i], values[i]), 27, 55 + i * 22, 18, i == 5 ? RESCUE : RAYWHITE);
+        if (s.boosted) DrawText("BOOST", 360, 143, 18, {254, 212, 102, 255});
+    }
+    void help() const {
+        const char* lines[] = {"Mouse: bank, dive and climb", "Left button faster, right slower", "A/D yaw    Q/E strafe    W/S thrust", "V view    R reset    T go to orbit", "F1 help    F11 window    ESC quit"};
+        const int top = height - 183;
+        DrawRectangle(15, top, 430, 168, PANEL);
+        DrawText("TAB  re-create the world", 27, top + 12, 18, BRIGHT);
+        for (int i = 0; i < 5; ++i) DrawText(lines[i], 27, top + 37 + i * 25, 18, RAYWHITE);
+    }
+
+    // A mark at a place in the world. Places out of sight get an arrow at the edge of the screen.
+    void mark(const State& s, Vec3d place, Color color, const char* label, bool arrow) const {
+        const Vector3 at = s.view.relative(place);
+        const std::string text = std::string(label) + distance(length(place - s.ship));
+        Vector2 p{};
+        const bool ahead = s.view.onScreen(at, p);
+        p = Vector2Scale(p, 1 / scale);
+        const float margin = 46;
+        if (ahead && p.x > margin && p.y > margin && p.x < float(width) - margin && p.y < float(height) - margin) {
+            const float r = 15;
+            for (const float a : {-1.0f, 1.0f}) for (const float b : {-1.0f, 1.0f}) { // Four corners.
+                DrawLineEx({p.x + a * r, p.y + b * r}, {p.x + a * r * 0.45f, p.y + b * r}, 2, color);
+                DrawLineEx({p.x + a * r, p.y + b * r}, {p.x + a * r, p.y + b * r * 0.45f}, 2, color);
+            }
+            DrawText(text.c_str(), int(p.x) - MeasureText(text.c_str(), 16) / 2, int(p.y) + 21, 16, color);
+            return;
+        }
+        if (!arrow) return;
+        const Vector3 right = Vector3Normalize(Vector3CrossProduct(s.view.forward, s.view.camera.up)), up = Vector3CrossProduct(right, s.view.forward);
+        const Vector2 d = Vector2Normalize({Vector3DotProduct(at, right), -Vector3DotProduct(at, up)}), middle{float(width) / 2, float(height) / 2};
+        const float reach = std::min((middle.x - 60) / std::max(std::fabs(d.x), 0.01f), (middle.y - 60) / std::max(std::fabs(d.y), 0.01f));
+        const Vector2 tip = Vector2Add(middle, Vector2Scale(d, std::min(reach, middle.y * 0.8f))), side{-d.y, d.x}, back = Vector2Subtract(tip, Vector2Scale(d, 20));
+        DrawTriangle(tip, Vector2Subtract(back, Vector2Scale(side, 9)), Vector2Add(back, Vector2Scale(side, 9)), color);
+        DrawText(text.c_str(), int(back.x - d.x * 22) - MeasureText(text.c_str(), 16) / 2, int(back.y - d.y * 16) - 8, 16, color);
+    }
+    void marks(const State& s) const {
+        if (altitudeOf(s.ship) > 20000) return;
+        if (const Survivor* survivor = s.objects.nearestSurvivor(s.ship)) {
+            mark(s, survivor->place, RESCUE, "RESCUE  ", true);
+            const double away = length(survivor->place - s.ship);
+            if (survivor->lifted > 0) {
+                const int w = 220, x = (width - w) / 2, y = height / 3 + 28;
+                DrawRectangle(x - 3, y - 3, w + 6, 16, PANEL);
+                DrawRectangle(x, y, int(float(w) * survivor->lifted), 10, RESCUE);
+                centred("TAKING ON BOARD", y - 28, 18, RESCUE);
+            } else if (away < 1500) centred(s.shipSpeed > WorldObjects::PICKUP_SPEED ? TextFormat("SLOW DOWN BELOW %.0f m/s TO RESCUE", WorldObjects::PICKUP_SPEED) : "FLY CLOSE TO THE POD", height / 3, 18, RESCUE);
+        }
+        for (const Reaper& r : s.reapers) if (const double away = length(r.place - s.ship); away > 350 && away < 9000) mark(s, r.place, ENEMY, "REAPER  ", false);
+    }
+
+    static Vector2 onMap(Vec3d place) { // 0 to 1 across and down the map of the planet.
+        const Vec3d d = normalize(place);
+        return {float(std::atan2(d.x, d.z) / (2 * PI) + 0.5), float(0.5 - std::asin(std::clamp(d.y, -1.0, 1.0)) / PI)};
+    }
+    static void dot2(Vector2 p, float r, Color color) { DrawCircleV(p, r + 1.5f, {10, 5, 5, 220}); DrawCircleV(p, r, color); }
+    static void arrow(Vector2 at, float angle) { // 0 is up.
+        const auto point = [&](float a, float d) { return Vector2{at.x + std::sin(angle + a) * d, at.y - std::cos(angle + a) * d}; };
+        DrawTriangle(point(0, 11), point(-2.5f, 9), point(2.5f, 9), {20, 20, 20, 255});
+        DrawTriangle(point(0, 8), point(-2.5f, 6), point(2.5f, 6), {255, 214, 70, 255});
+    }
+    static float beat() { return 0.5f + 0.5f * std::sin(float(std::fmod(GetTime(), 100.0)) * 5); }
+
+    // Draws a grid of squares, each corner with its own place on the map and shade.
+    template <class Corner>
+    static void grid(int nx, int ny, unsigned texture, const Corner& corner) {
+        rlSetTexture(texture);
+        rlBegin(RL_QUADS);
+        for (int j = 0; j < ny; ++j) for (int i = 0; i < nx; ++i) for (const auto& [a, b] : {std::pair{0, 0}, {0, 1}, {1, 1}, {1, 0}}) corner(float(i + a) / float(nx), float(j + b) / float(ny));
+        rlEnd();
+        rlSetTexture(0);
+    }
+    static unsigned char daylight(Vec3d direction) { return static_cast<unsigned char>(255 * std::clamp(0.62 + dot(direction, SUN_DIRECTION) * 3.0, 0.36, 1.0)); }
+
+    // The whole planet with north at the top. The dark half is where it is night.
+    void planetMap(const State& s, int left, int top) const {
+        const int w = PLANET_WIDTH, h = PLANET_WIDTH / 2;
+        DrawRectangle(left - 4, top - 4, w + 8, h + 8, {5, 15, 24, 190});
+        grid(48, 24, s.map.id, [&](float x, float y) {
+            const double lon = (x - 0.5) * 2 * PI, lat = (0.5 - y) * PI;
+            const unsigned char c = daylight({std::sin(lon) * std::cos(lat), std::sin(lat), std::cos(lon) * std::cos(lat)});
+            rlColor4ub(c, c, static_cast<unsigned char>(std::min(255, c + 14)), 240);
+            rlTexCoord2f(x, y);
+            rlVertex2f(float(left) + x * float(w), float(top) + y * float(h));
+        });
+        const auto at = [&](Vec3d place) { const Vector2 p = onMap(place); return Vector2{float(left) + p.x * float(w), float(top) + p.y * float(h)}; };
+        for (const Survivor& v : s.objects.survivors()) dot2(at(v.place), 1.8f, RESCUE);
+        arrow(at(s.ship), s.flight.heading() * DEG2RAD);
+        for (const Reaper& r : s.reapers) dot2(at(r.place), 2.2f, ENEMY);
+        DrawRectangleLines(left - 1, top - 1, w + 2, h + 2, Fade(BRIGHT, 0.6f));
+        DrawText("N", left + w / 2 - 4, top + 3, 14, RAYWHITE);
+    }
+    // The land around the ship. Up is where the nose points.
+    void nearbyMap(const State& s, int left, int top) const {
+        const float size = float(NEARBY_SIZE), half = size / 2, middleX = float(left) + half, middleY = float(top) + half;
+        DrawRectangle(left - 4, top - 4, NEARBY_SIZE + 8, NEARBY_SIZE + 8, {5, 15, 24, 190});
+        const Vec3d up = normalize(s.ship), ahead = s.flight.frame.toPlanet({-std::sin(s.flight.yaw), 0, std::cos(s.flight.yaw)}), right = cross(ahead, up);
+        const float here = onMap(s.ship).x;
+        grid(16, 16, s.map.id, [&](float x, float y) {
+            const Vec3d d = normalize(up + right * ((x * 2 - 1) * NEARBY_REACH / PLANET_RADIUS) + ahead * ((1 - y * 2) * NEARBY_REACH / PLANET_RADIUS));
+            Vector2 p = onMap(d);
+            p.x -= std::round(p.x - here); // No seam where the map ends.
+            const unsigned char c = daylight(d);
+            rlColor4ub(c, c, c, 240);
+            rlTexCoord2f(p.x, p.y);
+            rlVertex2f(float(left) + x * size, float(top) + y * size);
+        });
+        const auto show = [&](Vec3d place, float r, Color color, bool keep) {
+            const Vec3d off = place - s.ship;
+            Vector2 p{float(dot(off, right) / NEARBY_REACH), float(-dot(off, ahead) / NEARBY_REACH)};
+            const float far = std::max(std::fabs(p.x), std::fabs(p.y));
+            if (far > 1 && (!keep || dot(normalize(place), up) < 0.7)) return;
+            if (far > 0.96f) { p = Vector2Scale(p, 0.96f / far); r *= 0.7f; }
+            dot2({middleX + p.x * half, middleY + p.y * half}, r, color);
+        };
+        for (const Survivor& v : s.objects.survivors()) show(v.place, 3, RESCUE, &v == s.objects.nearestSurvivor(s.ship));
+        for (const Reaper& r : s.reapers) show(r.place, 3.4f + 1.2f * beat(), ENEMY, true);
+        arrow({middleX, middleY}, 0);
+        DrawRectangleLines(left - 1, top - 1, NEARBY_SIZE + 2, NEARBY_SIZE + 2, Fade(BRIGHT, 0.6f));
+        DrawText(TextFormat("%.0f km", NEARBY_REACH / 1000), left + 5, top + NEARBY_SIZE - 18, 14, RAYWHITE);
+    }
+};

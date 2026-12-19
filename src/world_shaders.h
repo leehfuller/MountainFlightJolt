@@ -1,16 +1,17 @@
-// GLSL that runs once per world to generate it: climate, heights, light, plants, the map and all textures.
+// GLSL that makes the world: climate, heights, light, plants, the map and all textures. The climate maps are made once per
+// world for the whole planet. Heights, light and plants are made tile by tile, while flying.
 #pragma once
 
-// Shared by every shader. All noise is built from cells whose count across the map is a whole number, so it wraps.
+// Shared by every shader.
 #define WORLD_GLSL_COMMON R"(#version 330
-const float PERIOD = 65536.0; // TERRAIN_PERIOD
-const float REGION = 32768.0; // Noise and tile counts are given per REGION. PERIOD must be a whole number of these.
-const float STEP = 4.0;       // TERRAIN_STEP
-const int GRID = 16384;       // TERRAIN_GRID
-const int PLANT_GRID = 8192;  // Plant cells along one side of the map.
-const float HEIGHT_LOW = -300.0, HEIGHT_SPAN = 3200.0; // Heights are stored as 16 bits: TERRAIN_LOW and TERRAIN_SPAN.
-const float PLANT_CELL = PERIOD / float(PLANT_GRID);
-const float LAPSE = 1.0 / 2600.0; // Cooling per metre of height, on the 0 to 1 heat scale.
+const float RADIUS = 83443.0268;                       // PLANET_RADIUS
+const float REGION = 32768.0;                          // Noise and texture repeats are counted per REGION.
+const float HEIGHT_LOW = -300.0, HEIGHT_SPAN = 3200.0; // Heights are stored as 16 bits over this range.
+const float LAPSE = 1.0 / 2600.0;                      // Cooling per metre of height, on the 0 to 1 heat scale.
+const float PLANT_CELL = 8.0;                          // One possible tree per cell.
+// Samples along one side of a tile, and the extra ones around it. Height samples lie on the corners of the grid.
+const float TILE_QUADS = 256.0, HEIGHT_SIZE = 273.0, HEIGHT_BORDER = 8.0, SURFACE_SIZE = 264.0, SURFACE_BORDER = 4.0;
+const float COVER_CELLS = 128.0, COVER_SIZE = 136.0, COVER_BORDER = 4.0;
 uint hashBits(ivec2 p, uint seed) {
     uint h = uint(p.x) * 0x9e3779b1u ^ uint(p.y) * 0x85ebca6bu ^ seed * 0xc2b2ae35u;
     h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
@@ -21,9 +22,7 @@ vec2 hash2(ivec2 p, uint seed) {
     uint h = hashBits(p, seed);
     return vec2(float(h & 0xffffu), float(h >> 16)) / 65535.0;
 }
-vec2 mapUV(vec2 metres) { return (metres / STEP + 0.5) / float(GRID); }
-float readHeight(sampler2D map, vec2 metres) { return textureLod(map, mapUV(metres), 0.0).r * HEIGHT_SPAN + HEIGHT_LOW; }
-float readHeight(sampler2D map, ivec2 p) { return texelFetch(map, p & (GRID - 1), 0).r * HEIGHT_SPAN + HEIGHT_LOW; }
+float readHeight(float stored) { return stored * HEIGHT_SPAN + HEIGHT_LOW; }
 vec4 storeHeight(float height) { return vec4((height - HEIGHT_LOW) / HEIGHT_SPAN, 0.0, 0.0, 1.0); }
 vec2 fade(vec2 f) { return f * f * f * (f * (f * 6.0 - 15.0) + 10.0); }
 // Smooth noise in [0,1]. p is in cells and wraps every `cells`, a power of two.
@@ -32,57 +31,108 @@ float wrapNoise(vec2 p, int cells, uint seed) {
     return mix(mix(hash1(i & m, seed), hash1((i + ivec2(1, 0)) & m, seed), u.x),
                mix(hash1((i + ivec2(0, 1)) & m, seed), hash1((i + ivec2(1, 1)) & m, seed), u.x), u.y);
 }
-// Where the plant of a cell stands, in metres. The cell is not wrapped, so the result stays near the viewer.
-vec2 plantPosition(ivec2 cell) { return (vec2(cell) + 0.15 + 0.7 * hash2(cell & (PLANT_GRID - 1), 301u)) * PLANT_CELL; }
+// A tile of the cube-sphere. Places on it are metres along the face from the middle of the tile, and directions are
+// (east, out, north) of the face. tileTan is the tangent of the tile's middle.
+uniform vec2 tileTan;
+uniform float tileSize;
+uniform int tileFace;
+uniform ivec2 tileCell; // The first plant cell of the tile.
+// The direction of a place, and how far it is from the direction of the tile's middle. Both are worked out without
+// subtracting nearly equal numbers, so the ground does not shake.
+vec3 tileDirection(vec2 m, out vec3 change) {
+    vec2 t = tan(m / RADIUS), d = t * (1.0 + tileTan * tileTan) / (1.0 - tileTan * t);
+    vec3 a = vec3(tileTan.x, 1.0, tileTan.y), e = vec3(d.x, 0.0, d.y), s = a + e;
+    float la = length(a), ls = length(s);
+    change = (e - a * (dot(2.0 * a + e, e) / ((ls + la) * la))) / ls;
+    return s / ls;
+}
+// Level axes at a place: x and z along the ground and y up.
+mat3 levelAxes(vec3 up) { vec3 x = normalize(vec3(1.0, 0.0, 0.0) - up * up.x); return mat3(x, up, cross(x, up)); }
+vec2 heightUV(vec2 m, float size) { return ((m / size + 0.5) * TILE_QUADS + HEIGHT_BORDER + 0.5) / HEIGHT_SIZE; }
+vec2 surfaceUV(vec2 m, float size) { return ((m / size + 0.5) * TILE_QUADS + SURFACE_BORDER + 0.5) / SURFACE_SIZE; }
+vec2 coverUV(vec2 m) { return ((m / tileSize + 0.5) * COVER_CELLS + COVER_BORDER) / COVER_SIZE; }
+// Random numbers of a plant cell, counted from the corner of its tile. They do not depend on the tile's size.
+vec2 plantLuck(ivec2 cell, uint seed) { return hash2(cell + tileCell, seed + uint(tileFace) * 7919u); }
+// Where the plant of a cell stands.
+vec2 plantPosition(ivec2 cell) { return (vec2(cell) + 0.15 + 0.7 * plantLuck(cell, 301u)) * PLANT_CELL - 0.5 * tileSize; }
 )"
 
+// Noise in space. The surface of the planet cuts through it, so there are no seams or poles.
 #define WORLD_GLSL_NOISE R"(
 uniform uint worldSeed; // Every value gives a different world. Only the maps that shape the world use it.
-int floorDiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
-// Each octave is the previous one multiplied by the integer matrix [2 -1; 1 2]: a rotation by 26.6 degrees and
-// a scale of sqrt(5). Rotating hides grid-aligned artefacts, and integers keep the map repeating exactly.
-float cornerValue(ivec2 p, int cells, int a, int b, uint seed) {
-    int size = cells * (a * a + b * b);
-    int tx = floorDiv(a * p.x + b * p.y, size) * cells;
-    int tz = floorDiv(a * p.y - b * p.x, size) * cells;
-    return hash1(p - ivec2(a * tx - b * tz, b * tx + a * tz), seed + worldSeed);
+uniform float texel;    // Metres between samples. Noise finer than this is left out, or it would flicker from afar.
+uniform mat3 faceAxes;  // East, out and north of the tile's face in planet space.
+uniform int cubeFace;   // 0 to 5 when making a map of the whole planet, and -1 for a tile.
+uniform float cubeSize;
+uint hashBits(ivec3 p, uint seed) {
+    uint h = uint(p.x) * 0x9e3779b1u ^ uint(p.y) * 0x85ebca6bu ^ uint(p.z) * 0x27d4eb2fu ^ seed * 0xc2b2ae35u;
+    h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+    return h;
 }
-float rotatedNoise(vec2 p, int cells, int a, int b, uint seed) {
-    vec2 q = vec2(float(a) * p.x - float(b) * p.y, float(b) * p.x + float(a) * p.y);
-    ivec2 i = ivec2(floor(q)); vec2 u = fade(fract(q));
-    return mix(mix(cornerValue(i, cells, a, b, seed), cornerValue(i + ivec2(1, 0), cells, a, b, seed), u.x),
-               mix(cornerValue(i + ivec2(0, 1), cells, a, b, seed), cornerValue(i + ivec2(1, 1), cells, a, b, seed), u.x), u.y);
+float hash1(ivec3 p, uint seed) { return float(hashBits(p, seed) & 0xffffffu) / 16777215.0; }
+vec3 hash3(ivec3 p, uint seed) {
+    uint h = hashBits(p, seed);
+    return vec3(float(h & 0x7ffu), float((h >> 11) & 0x7ffu), float(h >> 22) * 2.0) / 2047.0;
 }
-float cloudy(vec2 metres, int cells, int octaves, uint seed) { // Fractal noise in [0,1].
-    vec2 p = metres / REGION * float(cells);
-    cells *= int(PERIOD / REGION);
-    float sum = 0.0, total = 0.0, amplitude = 1.0; int a = 1, b = 0;
+float spaceNoise(vec3 p, uint seed) { // Smooth noise in [0,1]. p is in cells.
+    ivec3 i = ivec3(floor(p)); vec3 f = fract(p), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec4 a = vec4(hash1(i, seed), hash1(i + ivec3(1, 0, 0), seed), hash1(i + ivec3(0, 1, 0), seed), hash1(i + ivec3(1, 1, 0), seed));
+    vec4 b = vec4(hash1(i + ivec3(0, 0, 1), seed), hash1(i + ivec3(1, 0, 1), seed), hash1(i + ivec3(0, 1, 1), seed), hash1(i + ivec3(1, 1, 1), seed));
+    a = mix(a, b, u.z); a.xy = mix(a.xy, a.zw, u.y);
+    return clamp(0.5 + 1.16 * (mix(a.x, a.y, u.x) - 0.5), 0.0, 1.0);
+}
+// Every octave is turned against the one before, which hides the grid, and is sqrt(5) times finer.
+const mat3 TURN = 2.236 * mat3(0.80, 0.36, -0.48, -0.60, 0.48, -0.64, 0.0, 0.80, 0.60);
+float kept(float size) { return smoothstep(1.5 * texel, 3.0 * texel, size); }
+float cloudy(vec3 p, int cells, int octaves, uint seed) { // Fractal noise in [0,1]. p is in metres.
+    float size = REGION / float(cells), sum = 0.0, total = 0.0, amplitude = 1.0;
+    p /= size;
     for (int i = 0; i < octaves; ++i) {
-        sum += amplitude * rotatedNoise(p, cells, a, b, seed + uint(i)); total += amplitude; amplitude *= 0.46;
-        int c = a * 2 - b; b = a + b * 2; a = c;
+        float keep = kept(size);
+        sum += amplitude * (keep > 0.0 ? mix(0.5, spaceNoise(p, seed + uint(i) + worldSeed), keep) : 0.5);
+        total += amplitude; amplitude *= 0.46; size /= 2.236; p = TURN * p;
     }
     return sum / total;
 }
-// The nearest of many scattered points, `cells` of them across the whole map: offset and distance in metres, and a
-// random number for that point.
-vec4 scattered(vec2 metres, int cells, uint seed) {
+// The nearest of many points scattered over the planet, about one per size x size metres: offset and distance in metres,
+// and a random number for that point.
+vec4 scattered(vec3 p, float size, uint seed) {
     seed += worldSeed;
-    float size = PERIOD / float(cells);
-    vec2 p = metres / size; ivec2 i = ivec2(floor(p)); vec4 best = vec4(0.0, 0.0, 1e9, 0.0);
-    for (int z = -1; z <= 1; ++z) for (int x = -1; x <= 1; ++x) {
-        ivec2 o = i + ivec2(x, z), c = ivec2(mod(vec2(o), float(cells)));
-        vec2 d = (p - vec2(o) - 0.2 - 0.6 * hash2(c, seed)) * size;
-        if (dot(d, d) < best.z * best.z) best = vec4(d, length(d), hash1(c, seed + 1u));
+    vec3 up = normalize(p), at = up * RADIUS, offset = vec3(0.0);
+    ivec3 cell = ivec3(floor(at / size)); float nearest = 1e9, id = 0.0; vec3 site = up;
+    for (int z = -1; z <= 1; ++z) for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        ivec3 c = cell + ivec3(x, y, z);
+        vec3 q = (vec3(c) + 0.2 + 0.6 * hash3(c, seed)) * size; float r = length(q);
+        if (abs(r - RADIUS) > 0.5 * size) continue;
+        vec3 d = at - q * (RADIUS / r); float away = length(d);
+        if (away < nearest) { nearest = away; offset = d; site = q / r; id = hash1(c, seed + 1u); }
     }
-    return best;
+    mat3 level = levelAxes(site);
+    return vec4(dot(offset, level[0]), dot(offset, level[2]), nearest, id);
+}
+// The place on the planet that this pixel stands for, at sea level.
+vec2 tilePlace(float border) { return (gl_FragCoord.xy - 0.5 - border) * texel - 0.5 * tileSize; }
+vec3 cubePlace() {
+    vec2 s = gl_FragCoord.xy / cubeSize * 2.0 - 1.0;
+    return RADIUS * normalize(cubeFace == 0 ? vec3(1.0, -s.y, -s.x) : cubeFace == 1 ? vec3(-1.0, -s.y, s.x) : cubeFace == 2 ? vec3(s.x, 1.0, s.y)
+                            : cubeFace == 3 ? vec3(s.x, -1.0, -s.y) : cubeFace == 4 ? vec3(s.x, -s.y, 1.0) : vec3(-s.x, -s.y, -1.0));
+}
+vec3 planetPlace(vec2 m) { vec3 change; return faceAxes * tileDirection(m, change) * RADIUS; }
+// The slope in space (in face axes) from the height changes per metre along the two directions of the face.
+vec3 slopeFrom(vec2 m, float perU, float perV) {
+    vec3 a, b, c, d; vec2 e = vec2(max(texel, 8.0), 0.0);
+    tileDirection(m + e, a); tileDirection(m - e, b); tileDirection(m + e.yx, c); tileDirection(m - e.yx, d);
+    vec3 u = (a - b) * RADIUS / (2.0 * e.x), v = (c - d) * RADIUS / (2.0 * e.x);
+    float uu = dot(u, u), uv = dot(u, v), vv = dot(v, v);
+    return ((perU * vv - perV * uv) * u + (perV * uu - perU * uv) * v) / (uu * vv - uv * uv);
 }
 const float VOLCANO_REACH = 4600.0, CRATER = 400.0;
 float volcanoSize(float id) { return 0.55 + 0.45 * fract(id * 29.0); }
 // The nearest volcano: offset, distance, and a random number that is 0 if there is none. Distances are stretched for
 // smaller volcanoes, so that all of them can be treated alike.
-vec4 volcano(vec2 metres) {
-    vec4 v = scattered(metres, 6, 401u);
-    return v.w < 0.72 ? vec4(0.0, 0.0, 1e9, 0.0) : vec4(v.xyz / volcanoSize(v.w), v.w);
+vec4 volcano(vec3 p) {
+    vec4 v = scattered(p, 13000.0, 401u);
+    return v.w < 0.85 ? vec4(0.0, 0.0, 1e9, 0.0) : vec4(v.xyz / volcanoSize(v.w), v.w);
 }
 // 1 inside the lava lake and the streams that run down from it.
 float lavaAt(vec4 v) {
@@ -99,34 +149,43 @@ float lavaAt(vec4 v) {
 }
 )"
 
+// The three maps of the whole planet. Places may have any length.
+#define WORLD_GLSL_CLIMATE R"(
+uniform samplerCube climateMap;
+uniform samplerCube regionMap;
+uniform samplerCube featureMap;
+vec4 climateAt(vec3 p) { vec4 c = textureLod(climateMap, p, 0.0); c.a = c.a * 2.0 - 1.0; return c; }
+vec4 regionAt(vec3 p) { return textureLod(regionMap, p, 0.0); }
+vec4 featureAt(vec3 p) { return textureLod(featureMap, p, 0.0); }
+)"
+
 // ---------------------------------------------------------------------------------------------
 // Climate map: heat, moisture, mountains, continents. Everything else follows from it.
 // ---------------------------------------------------------------------------------------------
 static const char* const CLIMATE_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE R"(
 out vec4 result;
 void main() {
-    vec2 metres = gl_FragCoord.xy * PERIOD / 2048.0;
-    vec2 bent = metres + 1800.0 * (vec2(cloudy(metres, 8, 2, 201u), cloudy(metres, 8, 2, 211u)) - 0.5);
-    float land = cloudy(bent, 3, 4, 221u) - 0.455;
-    // The equator is at z = 0 and the poles are half a map away, like on a planet.
-    float heat = 0.52 + 0.46 * cos(6.2831853 * metres.y / PERIOD) + 0.42 * (cloudy(bent, 6, 3, 231u) - 0.5);
+    vec3 p = cubePlace(), wide = p * 0.5; // Continents and climates are twice as wide as the landscapes in them.
+    vec3 bent = wide + 1800.0 * (vec3(cloudy(wide, 8, 2, 201u), cloudy(wide, 8, 2, 211u), cloudy(wide, 8, 2, 216u)) - 0.5);
+    float land = cloudy(bent, 3, 5, 221u) - 0.475;
+    float across = p.y / RADIUS; // Sine of the latitude.
+    float heat = 0.98 - 0.92 * across * across + 0.42 * (cloudy(bent, 6, 3, 231u) - 0.5);
     float wet = smoothstep(0.30, 0.68, cloudy(bent, 4, 3, 241u));
     float peaks = smoothstep(0.50, 0.66, cloudy(bent, 5, 2, 251u)) * smoothstep(0.015, 0.11, land);
-    result = vec4(clamp(heat, 0.0, 1.0), wet, peaks, land);
+    result = vec4(clamp(heat, 0.0, 1.0), wet, peaks, land * 0.5 + 0.5);
 }
 )";
 
 // ---------------------------------------------------------------------------------------------
 // Special landscapes that replace the ordinary one in places.
 // Region map: volcano nearness, limestone towers, canyons, wetland (lakes where it is cold)
-// Feature map: lava, autumn woods, salt flats, painted hills
+// Feature map: unused, autumn woods, salt flats, painted hills
 // ---------------------------------------------------------------------------------------------
-static const char* const REGION_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE R"(
-uniform sampler2D climateMap;
+static const char* const REGION_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE WORLD_GLSL_CLIMATE R"(
 out vec4 result;
 void main() {
-    vec2 metres = gl_FragCoord.xy * PERIOD / 2048.0;
-    vec4 climate = textureLod(climateMap, metres / PERIOD, 0.0);
+    vec3 metres = cubePlace();
+    vec4 climate = climateAt(metres);
     float heat = climate.r, wet = climate.g, level = 1.0 - smoothstep(0.1, 0.5, climate.b), land = climate.a;
     float fire = clamp(1.0 - volcano(metres).z / VOLCANO_REACH, 0.0, 1.0), calm = 1.0 - smoothstep(0.0, 0.25, fire);
     float towers = smoothstep(0.52, 0.60, cloudy(metres, 5, 3, 261u)) * smoothstep(0.50, 0.60, heat) * smoothstep(0.30, 0.45, wet) * smoothstep(-0.045, -0.03, land);
@@ -135,49 +194,43 @@ void main() {
     result = vec4(fire, vec3(towers, canyons, water) * level * calm);
 }
 )";
-static const char* const FEATURE_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE R"(
-uniform sampler2D climateMap;
-uniform sampler2D regionMap;
+static const char* const FEATURE_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE WORLD_GLSL_CLIMATE R"(
 out vec4 result;
 void main() {
-    vec2 metres = gl_FragCoord.xy * PERIOD / 4096.0;
-    vec4 climate = textureLod(climateMap, metres / PERIOD, 0.0), region = textureLod(regionMap, metres / PERIOD, 0.0);
+    vec3 metres = cubePlace();
+    vec4 climate = climateAt(metres), region = regionAt(metres);
     float heat = climate.r, dry = 1.0 - smoothstep(0.26, 0.46, climate.g);
     float autumn = smoothstep(0.47, 0.55, cloudy(metres, 6, 4, 291u)) * smoothstep(0.30, 0.38, heat) * smoothstep(0.70, 0.60, heat);
     float salt = smoothstep(0.54, 0.58, cloudy(metres, 7, 4, 301u)) * smoothstep(0.56, 0.66, heat) * dry * smoothstep(0.02, 0.05, climate.a) * (1.0 - smoothstep(0.05, 0.2, climate.b)) * (1.0 - smoothstep(0.0, 0.2, region.b)) * (1.0 - smoothstep(0.0, 0.2, region.r));
     float painted = smoothstep(0.47, 0.55, cloudy(metres, 5, 4, 311u)) * smoothstep(0.40, 0.50, heat) * (1.0 - smoothstep(0.36, 0.52, climate.g));
-    result = vec4(lavaAt(volcano(metres)), autumn, salt, painted);
+    result = vec4(0.0, autumn, salt, painted);
 }
 )";
 
 // ---------------------------------------------------------------------------------------------
 // The lie of the land before erosion, in metres above the sea
 // ---------------------------------------------------------------------------------------------
-static const char* const LAND_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE R"(
-uniform sampler2D climateMap;
-uniform sampler2D regionMap;
-uniform sampler2D featureMap;
+static const char* const LAND_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE WORLD_GLSL_CLIMATE R"(
 out vec4 result;
 const int BASE_CELLS = 8;   // The largest mountains are REGION / BASE_CELLS, about 4 km, across.
 const int BASE_OCTAVES = 4; // Erosion adds everything smaller.
 const float PEAK_HEIGHT = 2100.0;
 
 // Ridged multifractal: folded noise gives crests, and each octave only adds detail where the last one was high.
-float mountains(vec2 metres) {
-    vec2 p = metres / REGION * float(BASE_CELLS);
-    float sum = 0.0, amplitude = 1.0, weight = 1.0; int a = 1, b = 0;
+float mountains(vec3 p) {
+    float size = REGION / float(BASE_CELLS), sum = 0.0, amplitude = 1.0, weight = 1.0;
+    p /= size;
     for (int i = 0; i < BASE_OCTAVES; ++i) {
-        float centred = 2.0 * rotatedNoise(p, BASE_CELLS * int(PERIOD / REGION), a, b, uint(i) + 11u) - 1.0;
+        float centred = 2.0 * spaceNoise(p, uint(i) + 11u + worldSeed) - 1.0;
         float ridge = max(1.0 - sqrt(centred * centred + 0.008), 0.0);
-        ridge *= ridge;
+        ridge = mix(0.4, ridge * ridge, kept(size));
         sum += amplitude * ridge * weight;
         weight = clamp(ridge * 1.9, 0.0, 1.0);
-        amplitude *= 0.46;
-        int c = a * 2 - b; b = a + b * 2; a = c;
+        amplitude *= 0.46; size /= 2.236; p = TURN * p;
     }
     return pow(sum / 1.834, 1.1);
 }
-float ordinary(vec2 metres, vec4 climate) {
+float ordinary(vec3 metres, vec4 climate) {
     float land = climate.a + 0.085 * (cloudy(metres, 24, 4, 21u) - 0.5); // Bays, headlands and islands.
     if (land < 0.0) return max(-900.0 * -land - 1.0, -260.0);
     float inland = smoothstep(0.0, 0.07, land);
@@ -190,12 +243,12 @@ float ordinary(vec2 metres, vec4 climate) {
     float cliffs = smoothstep(0.52, 0.60, cloudy(metres, 14, 2, 51u));
     height += cliffs * 55.0 * smoothstep(0.004, 0.014, land);
     // Rivers wind through the lowlands at sea level.
-    float river = abs(2.0 * cloudy(metres + 260.0 * (vec2(cloudy(metres, 48, 2, 61u), cloudy(metres, 48, 2, 64u)) - 0.5), 9, 2, 67u) - 1.0);
+    float river = abs(2.0 * cloudy(metres + 260.0 * (vec3(cloudy(metres, 48, 2, 61u), cloudy(metres, 48, 2, 64u), cloudy(metres, 48, 2, 69u)) - 0.5), 9, 2, 67u) - 1.0);
     float lowland = (1.0 - smoothstep(0.02, 0.35, climate.b)) * (1.0 - 0.9 * desert);
     height *= mix(1.0, smoothstep(0.0, 0.20, river) * 0.85 + 0.15, lowland);
     height = mix(height, -7.0, lowland * (1.0 - smoothstep(0.012, 0.030, river)) * (1.0 - smoothstep(60.0, 110.0, height)));
     // Sand dunes.
-    float crest = 1.0 - abs(2.0 * cloudy(metres * vec2(1.0, 2.0), 70, 2, 81u) - 1.0);
+    float crest = 1.0 - abs(2.0 * cloudy(metres * vec3(1.0, 2.0, 1.0), 70, 2, 81u) - 1.0);
     height += desert * inland * (1.0 - smoothstep(0.05, 0.4, climate.b)) * 34.0 * crest * crest;
     // Mountain ranges. In deserts they wear into stepped mesas instead.
     float range = PEAK_HEIGHT * mountains(metres) * climate.b;
@@ -203,9 +256,9 @@ float ordinary(vec2 metres, vec4 climate) {
     float mesa = 95.0 * (floor(level) + smoothstep(0.62, 0.95, part) * 0.9 + part * 0.1) * 0.75;
     return height + mix(range, mesa, desert);
 }
-float world(vec2 metres) {
-    vec4 climate = textureLod(climateMap, metres / PERIOD, 0.0), region = textureLod(regionMap, metres / PERIOD, 0.0);
-    float salt = textureLod(featureMap, metres / PERIOD, 0.0).b;
+float world(vec3 metres) {
+    vec4 climate = climateAt(metres), region = regionAt(metres);
+    float salt = featureAt(metres).b;
     vec4 v = volcano(metres);
     climate.b *= 1.0 - smoothstep(0.05, 0.35, region.r); // Volcanoes stand alone.
     float height = ordinary(metres, climate);
@@ -218,7 +271,7 @@ float world(vec2 metres) {
     }
     // A high plateau, cut down to sea level in steps by a river and its side valleys.
     if (region.b > 0.0) {
-        vec2 bent = metres + 420.0 * (vec2(cloudy(metres, 34, 3, 121u), cloudy(metres, 34, 3, 124u)) - 0.5);
+        vec3 bent = metres + 420.0 * (vec3(cloudy(metres, 34, 3, 121u), cloudy(metres, 34, 3, 124u), cloudy(metres, 34, 3, 137u)) - 0.5);
         float gorge = min(abs(2.0 * cloudy(bent, 5, 2, 127u) - 1.0), 0.045 + 1.1 * abs(2.0 * cloudy(bent, 13, 2, 131u) - 1.0));
         float climb = smoothstep(0.018, 0.21, gorge) * 5.0;
         climb = (floor(climb) + smoothstep(0.50, 0.92, fract(climb)) * 0.88 + fract(climb) * 0.12) / 5.0;
@@ -231,7 +284,7 @@ float world(vec2 metres) {
         height = mix(height, clamp(height, -14.0, 60.0), smoothstep(0.0, 0.5, region.g));
         float foot = min(height, -14.0); // Where there is no tower, the sea floor stays as it is.
         for (int i = 0; i < 2; ++i) {
-            vec4 s = scattered(metres, i == 0 ? 224 : 352, 141u + uint(i) * 10u);
+            vec4 s = scattered(metres, i == 0 ? 292.0 : 186.0, 141u + uint(i) * 10u);
             float radius = (i == 0 ? 62.0 : 38.0) * (0.75 + 0.7 * fract(s.w * 13.0));
             float edge = s.z + 46.0 * (cloudy(metres, 300, 2, 151u) - 0.5);
             float rise = smoothstep(radius * 1.25, radius * 0.62, edge) * (1.0 - 0.18 * smoothstep(0.0, radius, edge));
@@ -241,21 +294,22 @@ float world(vec2 metres) {
     }
     // Icebergs in polar seas.
     if (climate.r < 0.24 && climate.a < -0.02) {
-        vec4 s = scattered(metres, 112, 161u);
+        vec4 s = scattered(metres, 585.0, 161u);
         float radius = 70.0 + 130.0 * fract(s.w * 11.0), edge = s.z + 90.0 * (cloudy(metres, 190, 3, 164u) - 0.5);
         float tall = (16.0 + 70.0 * fract(s.w * 5.0)) * (0.6 + 0.8 * cloudy(metres, 160, 2, 167u));
         if (s.w < 0.42) height = max(height, mix(-60.0, tall, smoothstep(radius, radius * 0.80, edge) * smoothstep(0.24, 0.18, climate.r)));
     }
     // Coral rings around shallow lagoons in warm seas.
     if (climate.r > 0.56 && climate.a < -0.035) {
-        const float SPACING = PERIOD / 20.0;
+        const float SPACING = 3277.0;
         float bend = 260.0 * (cloudy(metres, 30, 2, 174u) - 0.5), sand = 24.0 * smoothstep(0.36, 0.62, cloudy(metres, 60, 3, 177u)), reef = -1000.0;
-        ivec2 cell = ivec2(floor(metres / SPACING));
-        for (int z = -1; z <= 1; ++z) for (int x = -1; x <= 1; ++x) { // Rings may touch, so look at all the near ones.
-            ivec2 o = cell + ivec2(x, z), c = ivec2(mod(vec2(o), 20.0));
-            float id = hash1(c, 172u + worldSeed), ring = 420.0 + 620.0 * fract(id * 9.0);
-            float away = length(metres - (vec2(o) + 0.2 + 0.6 * hash2(c, 171u + worldSeed)) * SPACING) + bend - ring;
-            if (id < 0.62) reef = max(reef, -5.5 - 1.5 * smoothstep(-60.0, -300.0, away) - max(away - 60.0, 0.0) * 0.32 + exp(-away * away / 9000.0) * sand);
+        ivec3 cell = ivec3(floor(metres / SPACING));
+        for (int z = -1; z <= 1; ++z) for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) { // Rings may touch, so look at all the near ones.
+            ivec3 c = cell + ivec3(x, y, z);
+            vec3 q = (vec3(c) + 0.2 + 0.6 * hash3(c, 171u + worldSeed)) * SPACING; float r = length(q);
+            if (abs(r - RADIUS) > 0.5 * SPACING) continue;
+            float id = hash1(c, 172u + worldSeed), ring = 420.0 + 620.0 * fract(id * 9.0), away = length(metres - q * (RADIUS / r)) + bend - ring;
+            if (id < 0.26) reef = max(reef, -5.5 - 1.5 * smoothstep(-60.0, -300.0, away) - max(away - 60.0, 0.0) * 0.32 + exp(-away * away / 9000.0) * sand);
         }
         reef = mix(-70.0, reef, (1.0 - smoothstep(-0.050, -0.035, climate.a)) * smoothstep(0.56, 0.60, climate.r)); // No sudden edges.
         height = max(height, reef);
@@ -272,59 +326,63 @@ float world(vec2 metres) {
     }
     return clamp(height, HEIGHT_LOW + 1.0, HEIGHT_LOW + HEIGHT_SPAN - 60.0);
 }
-void main() { result = storeHeight(world((gl_FragCoord.xy - 0.5) * STEP)); }
-
+void main() { result = storeHeight(world(cubeFace >= 0 ? cubePlace() : planetPlace(tilePlace(HEIGHT_BORDER)))); }
 )";
 
 // ---------------------------------------------------------------------------------------------
 // Height map: the same land with gullies worn into every slope
 // ---------------------------------------------------------------------------------------------
-static const char* const EROSION_SHADER = WORLD_GLSL_COMMON R"(
+static const char* const EROSION_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE R"(
 uniform sampler2D heightMap;
 out vec4 result;
-float land(ivec2 offset) { return readHeight(heightMap, ivec2(gl_FragCoord.xy) + offset); }
+float land(ivec2 offset) { return readHeight(texelFetch(heightMap, clamp(ivec2(gl_FragCoord.xy) + offset, ivec2(0), ivec2(HEIGHT_SIZE - 1.0)), 0).r); }
 
 // One octave of erosion: stripes that run downhill. Every cell has its own stripes around its own pivot, and
-// neighbouring cells are blended. Returns the height in [-1,1] and its gradient per cell.
+// neighbouring cells are blended. Returns the height in [-1,1] and, in yzw, its gradient per cell.
 // After Clay John's "Eroded Terrain Noise" and Rune Skovbo Johansen's erosion filter.
-vec3 gullies(vec2 p, int cells, vec2 across, uint seed) {
+vec4 gullies(vec3 p, vec3 across, uint seed) {
     const float TAU = 6.2831853;
-    ivec2 i = ivec2(floor(p)); vec2 f = fract(p);
-    vec3 sum = vec3(0.0); float total = 0.0;
-    for (int z = -2; z <= 2; ++z) for (int x = -2; x <= 2; ++x) {
-        ivec2 o = ivec2(x, z);
-        vec2 d = f - vec2(o) - hash2((i + o) & (cells - 1), seed);
-        float w = exp(-2.0 * dot(d, d));
+    ivec3 i = ivec3(floor(p)); vec3 f = fract(p);
+    vec4 sum = vec4(0.0); float total = 0.02;
+    for (int z = -1; z <= 1; ++z) for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        ivec3 o = ivec3(x, y, z);
+        vec3 d = f - vec3(o) - hash3(i + o, seed);
+        float w = 1.0 - dot(d, d);
+        if (w <= 0.0) continue;
+        w *= w * w;
         float phase = dot(d, across) * TAU;
-        sum += w * vec3(cos(phase), -sin(phase) * TAU * across);
+        sum += w * vec4(cos(phase), -sin(phase) * TAU * across);
         total += w;
     }
     return sum / total;
 }
 void main() {
-    vec2 metres = (gl_FragCoord.xy - 0.5) * STEP;
+    vec2 m = tilePlace(HEIGHT_BORDER);
     float height = land(ivec2(0));
     if (height > 1.0) {
-        vec2 slope = vec2(land(ivec2(3, 0)) - land(ivec2(-3, 0)), land(ivec2(0, 3)) - land(ivec2(0, -3))) / (6.0 * STEP);
+        vec3 change, up = tileDirection(m, change), p = faceAxes * up * RADIUS;
+        int reach = texel < 6.0 ? 3 : texel < 12.0 ? 2 : 1;
+        vec3 slope = slopeFrom(m, land(ivec2(reach, 0)) - land(ivec2(-reach, 0)), land(ivec2(0, reach)) - land(ivec2(0, -reach))) / (2.0 * float(reach) * texel);
         // Every octave follows the slopes left by the larger ones, so small gullies branch off big ones.
         float above = smoothstep(2.0, 40.0, height);
-        int cells = 128;        // 512 m
+        float size = 512.0;
         float strength = 0.125; // Depth relative to width.
         for (int i = 0; i < 6; ++i) {
-            float size = PERIOD / float(cells);
+            float keep = kept(size);
+            if (keep <= 0.0) break;
             float steepness = length(slope);
-            vec2 downhill = slope / max(steepness, 1e-4);
-            float amount = size * strength * smoothstep(0.08, 0.75, steepness) * above;
-            vec3 g = gullies(metres / size, cells, vec2(-downhill.y, downhill.x), uint(i) + 71u);
+            vec3 downhill = slope / max(steepness, 1e-4);
+            float amount = keep * size * strength * smoothstep(0.08, 0.75, steepness) * above;
+            vec4 g = gullies(p / size, faceAxes * cross(up, downhill), uint(i) + 71u + worldSeed);
+            vec3 steeper = transpose(faceAxes) * g.yzw;
             height += g.x * amount;
-            slope += g.yz * amount / size;
-            cells *= 2;
+            slope += (steeper - up * dot(steeper, up)) * amount / size;
+            size *= 0.5;
             strength *= 0.87;
         }
         // Broken rock on the steepest faces, and slight unevenness elsewhere.
         float steep = smoothstep(0.7, 1.4, length(slope));
-        height += steep * 5.0 * (wrapNoise(metres / 32.0, 1024, 5u) - 0.5) + steep * 2.0 * (wrapNoise(metres / 16.0, 2048, 6u) - 0.5);
-        height += above * 2.0 * (wrapNoise(metres / 32.0, 1024, 7u) - 0.5);
+        height += kept(32.0) * (steep * 5.0 + above * 2.0) * (spaceNoise(p / 32.0, 5u) - 0.5) + kept(16.0) * steep * 2.0 * (spaceNoise(p / 16.0, 6u) - 0.5);
         height = max(height, 0.5);
     }
     result = storeHeight(height);
@@ -338,7 +396,7 @@ out vec4 result;
 void main() {
     float sum = 0.0;
     for (int z = -1; z <= 1; ++z) for (int x = -1; x <= 1; ++x)
-        sum += float((2 - abs(x)) * (2 - abs(z))) * texelFetch(heightMap, (ivec2(gl_FragCoord.xy) + ivec2(x, z)) & (GRID - 1), 0).r;
+        sum += float((2 - abs(x)) * (2 - abs(z))) * texelFetch(heightMap, clamp(ivec2(gl_FragCoord.xy) + ivec2(x, z), ivec2(0), ivec2(HEIGHT_SIZE - 1.0)), 0).r;
     result = vec4(sum / 16.0, 0.0, 0.0, 1.0);
 }
 )";
@@ -346,60 +404,78 @@ void main() {
 // ---------------------------------------------------------------------------------------------
 // Surface map: normal.x, normal.z, sunlight, ambient occlusion, all scaled to [0,1]
 // ---------------------------------------------------------------------------------------------
-static const char* const SURFACE_SHADER = WORLD_GLSL_COMMON R"(
+static const char* const SURFACE_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE R"(
 uniform sampler2D heightMap;
-uniform vec3 sunDir;
+uniform sampler2D widerMap;   // The heights of two larger tiles around this one, for ground outside it.
+uniform sampler2D widestMap;
+uniform samplerCube baseMap;  // Coarse heights of the whole planet, for everything further away.
+uniform vec3 wider;           // Middle of the larger tile relative to this one, and its size.
+uniform vec3 widest;
+uniform vec2 tileMiddle;      // In metres along the face.
+uniform vec3 sunDir;          // In planet space.
 out vec4 result;
-const float CELL = PERIOD / 8192.0; // Half as fine as the heights. Close up, the ground shader works out finer slopes itself.
-float groundAt(vec2 metres) { return max(readHeight(heightMap, metres), 0.0); }
+bool inside(vec2 m, float size) { return max(abs(m.x), abs(m.y)) < size * (0.5 + 5.0 / TILE_QUADS); }
+// Height of a place (in face axes, any length) above the ground.
+float clearance(vec3 q) {
+    float stored;
+    vec2 m = atan(q.xz / max(q.y, 1.0)) * RADIUS - tileMiddle;
+    if (inside(m, tileSize)) stored = textureLod(heightMap, heightUV(m, tileSize), 0.0).r;
+    else if (inside(m - wider.xy, wider.z)) stored = textureLod(widerMap, heightUV(m - wider.xy, wider.z), 0.0).r;
+    else if (inside(m - widest.xy, widest.z)) stored = textureLod(widestMap, heightUV(m - widest.xy, widest.z), 0.0).r;
+    else stored = textureLod(baseMap, faceAxes * q, 0.0).r;
+    return length(q) - RADIUS - max(readHeight(stored), 0.0);
+}
+float ground(vec2 m) { return max(readHeight(textureLod(heightMap, heightUV(m, tileSize), 0.0).r), 0.0); }
 void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    vec2 metres = gl_FragCoord.xy * CELL - 0.5 * STEP;
-    float h = groundAt(metres); vec2 e = vec2(CELL * 0.75, 0.0);
-    vec3 n = normalize(vec3(groundAt(metres - e) - groundAt(metres + e), 2.0 * e.x, groundAt(metres - e.yx) - groundAt(metres + e.yx)));
+    vec2 m = tilePlace(SURFACE_BORDER), e = vec2(texel, 0.0);
+    float h = ground(m);
+    vec3 change, up = tileDirection(m, change);
+    vec3 slope = slopeFrom(m, ground(m + e) - ground(m - e), ground(m + e.yx) - ground(m - e.yx)) / (2.0 * texel);
+    mat3 level = levelAxes(up);
+    vec3 n = normalize(vec3(-dot(slope, level[0]), 1.0, -dot(slope, level[2])));
     // Walk towards the sun to find mountain shadows.
-    vec2 toSun = normalize(sunDir.xz);
-    float rise = sunDir.y / length(sunDir.xz);
-    float lit = 1.0, t = 6.0;
-    for (int i = 0; i < 90 && lit > 0.0; ++i) {
-        lit = min(lit, 0.6 + 11.0 * (h + t * rise - groundAt(metres + toSun * t)) / t);
-        t += 4.0 + t * 0.045;
+    vec3 at = up * (RADIUS + h), sun = transpose(faceAxes) * sunDir;
+    float grain = texel / 4.0, lit = smoothstep(-0.07, 0.03, dot(up, sun)), t = 6.0 * grain;
+    for (int i = 0; i < 90 && lit > 0.0 && t < 16000.0; ++i) {
+        lit = min(lit, 0.6 + 11.0 * clearance(at + sun * t) / t);
+        t += 4.0 * grain + t * 0.045;
     }
     // Measure how much sky the surrounding ground hides.
     float open = 0.0;
     for (int d = 0; d < 12; ++d) {
         float angle = (float(d) + 0.5) * 6.2831853 / 12.0;
-        vec2 dir = vec2(cos(angle), sin(angle));
-        float horizon = 0.0, r = 6.0;
-        for (int s = 0; s < 8; ++s) { horizon = max(horizon, (groundAt(metres + dir * r) - h) / r); r *= 1.9; }
+        vec3 dir = level[0] * cos(angle) + level[2] * sin(angle);
+        float horizon = 0.0, r = 6.0 * grain;
+        for (int s = 0; s < 8; ++s) { horizon = max(horizon, -clearance(at + dir * r) / r); r *= 1.9; }
         open += 1.0 - horizon / sqrt(1.0 + horizon * horizon);
     }
     // Random rounding hides the steps of 8-bit storage.
+    ivec2 p = ivec2(gl_FragCoord.xy);
     vec4 noise = (vec4(hash2(p, 1u), hash2(p, 2u)) - 0.5) / 255.0;
     result = vec4(n.xz * 0.5 + 0.5, clamp(lit, 0.0, 1.0), open / 12.0) + noise;
 }
 )";
 
 // ---------------------------------------------------------------------------------------------
-// Plant map, one cell per possible tree: kind / 8, size, grass cover, tree cover
+// Cover map, one cell per possible tree: kind / 8, lava, grass cover, tree cover. Only the finest tiles have kinds.
 // Kinds: 0 none, 1 conifer, 2 broadleaf, 3 palm, 4 bush, 5 acacia, 6 cactus
 // ---------------------------------------------------------------------------------------------
-static const char* const PLANT_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE R"(
+static const char* const PLANT_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE WORLD_GLSL_CLIMATE R"(
 uniform sampler2D heightMap;
 uniform sampler2D surfaceMap;
-uniform sampler2D climateMap;
-uniform sampler2D regionMap;
-uniform sampler2D featureMap;
 out vec4 result;
 void main() {
-    ivec2 cell = ivec2(gl_FragCoord.xy);
-    vec2 metres = plantPosition(cell);
-    vec2 uv = mapUV(metres);
-    float height = readHeight(heightMap, metres);
-    vec4 region = textureLod(regionMap, metres / PERIOD, 0.0), feature = textureLod(featureMap, metres / PERIOD, 0.0);
+    ivec2 cell = ivec2(gl_FragCoord.xy) - ivec2(COVER_BORDER);
+    bool finest = tileSize < COVER_CELLS * PLANT_CELL * 1.5;
+    vec2 m = finest ? plantPosition(cell) : (vec2(cell) + 0.5) / COVER_CELLS * tileSize - 0.5 * tileSize;
+    vec2 uv = surfaceUV(m, tileSize);
+    vec3 metres = planetPlace(m);
+    float height = readHeight(textureLod(heightMap, heightUV(m, tileSize), 0.0).r);
+    vec4 region = regionAt(metres), feature = featureAt(metres);
+    feature.r = lavaAt(volcano(metres));
     vec2 tilt = textureLod(surfaceMap, uv, 0.0).xy * 2.0 - 1.0;
     float flatness = sqrt(max(1.0 - dot(tilt, tilt), 0.0));
-    vec4 climate = textureLod(climateMap, metres / PERIOD, 0.0);
+    vec4 climate = climateAt(metres);
     float heat = climate.r - max(height, 0.0) * LAPSE, wet = climate.g;
     float swamp = smoothstep(0.2, 0.6, region.a);
     float dryland = mix(smoothstep(2.5, 5.0, height), smoothstep(0.4, 1.4, height), swamp);
@@ -411,9 +487,9 @@ void main() {
     float cover = smoothstep(0.555, 0.615, patches * 0.80 + wet * 0.22 + 0.10 * max(region.g, region.a) - 0.09 * savanna - 0.5 * smoothstep(0.30, 0.18, heat));
     cover *= gentle * dryland * barren * smoothstep(0.15, 0.22, heat);
     float lone = (0.02 + 0.035 * savanna) * gentle * dryland * barren * smoothstep(0.16, 0.24, heat); // Lone trees and bushes.
-    bool thorny = savanna > 0.25 + 0.5 * hash1(cell, 361u), arid = wet < 0.30 && heat > 0.56;
+    bool thorny = savanna > 0.25 + 0.5 * plantLuck(cell, 361u).x, arid = wet < 0.30 && heat > 0.56;
     float beach = (1.0 - smoothstep(6.0, 10.0, height)) * dryland * smoothstep(0.58, 0.68, heat) * gentle * barren * (1.0 - swamp) * 0.22;
-    vec2 luck = hash2(cell, 331u); float size = hash1(cell, 341u), mixing = heat + 0.14 * (hash1(cell, 351u) - 0.5);
+    vec2 luck = plantLuck(cell, 331u); float size = plantLuck(cell, 341u).x, mixing = heat + 0.14 * (plantLuck(cell, 351u).x - 0.5);
 
     float kind = 0.0;
     if (luck.x < cover * 0.92) kind = thorny ? 5.0 : mixing < 0.44 ? 1.0 : mixing > 0.80 && luck.y < 0.45 ? 3.0 : 2.0;
@@ -424,42 +500,42 @@ void main() {
     float grass = smoothstep(0.16, 0.36, wet + 0.35 * (patches - 0.5)) * smoothstep(0.74, 0.84, flatness) * mix(smoothstep(3.0, 6.0, height), smoothstep(0.5, 1.5, height), swamp) * smoothstep(0.17, 0.26, heat);
     grass = max(grass, savanna * smoothstep(0.74, 0.84, flatness) * smoothstep(3.0, 6.0, height)) * barren;
     grass = max(grass, smoothstep(0.2, 0.6, region.g) * smoothstep(0.30, 0.60, flatness) * dryland);
-    result = vec4(kind / 8.0, size, grass, cover);
+    result = vec4(finest ? kind / 8.0 : 0.0, feature.r, grass, cover);
 }
 )";
 
 // ---------------------------------------------------------------------------------------------
-// The mini map, which also covers the planet seen from high up
+// The mini map: the whole planet, with the north pole along the top and the south pole along the bottom
 // ---------------------------------------------------------------------------------------------
-static const char* const MAP_SHADER = WORLD_GLSL_COMMON R"(
-uniform sampler2D heightMap;
-uniform sampler2D surfaceMap;
-uniform sampler2D climateMap;
-uniform sampler2D plantMap;
-uniform sampler2D regionMap;
-uniform sampler2D featureMap;
+static const char* const MAP_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE WORLD_GLSL_CLIMATE R"(
+uniform samplerCube baseMap;
+uniform vec3 sunDir;
 out vec4 result;
+float heightOf(vec3 p) { return readHeight(textureLod(baseMap, p, 0.0).r); }
 void main() {
-    vec4 surface = vec4(0.0), plants = vec4(0.0); float height = 0.0;
-    vec2 corner = floor(gl_FragCoord.xy) * PERIOD / 2048.0;
-    for (int i = 0; i < 16; ++i) { // Average the ground inside this pixel.
-        vec2 metres = corner + (vec2(i % 4, i / 4) + 0.5) * 8.0, uv = metres / PERIOD;
-        surface += textureLod(surfaceMap, uv, 0.0) / 16.0; plants += textureLod(plantMap, uv, 0.0) / 16.0;
-        height += readHeight(heightMap, metres) / 16.0;
-    }
-    vec4 climate = textureLod(climateMap, gl_FragCoord.xy / 2048.0, 0.0), region = textureLod(regionMap, gl_FragCoord.xy / 2048.0, 0.0), feature = textureLod(featureMap, gl_FragCoord.xy / 2048.0, 0.0);
-    vec2 tilt = surface.xy * 2.0 - 1.0; float flatness = sqrt(max(1.0 - dot(tilt, tilt), 0.0));
+    // x runs from 180 degrees west to 180 degrees east and y from the north pole down.
+    vec2 angle = vec2(gl_FragCoord.x / 2048.0 * 2.0 - 1.0, 0.5 - gl_FragCoord.y / 1024.0) * 3.14159265;
+    vec3 up = vec3(sin(angle.x) * cos(angle.y), sin(angle.y), cos(angle.x) * cos(angle.y)), p = up * RADIUS;
+    vec3 east = vec3(cos(angle.x), 0.0, -sin(angle.x)), north = cross(up, east);
+    float height = heightOf(p), step = 130.0;
+    vec4 climate = climateAt(p), region = regionAt(p), feature = featureAt(p);
+    feature.r = lavaAt(volcano(p));
+    vec2 slope = vec2(max(heightOf(p + east * step), 0.0) - max(heightOf(p - east * step), 0.0), max(heightOf(p + north * step), 0.0) - max(heightOf(p - north * step), 0.0)) / (2.0 * step);
+    vec3 normal = normalize(vec3(-slope, 1.0)); float flatness = normal.z;
     float heat = climate.r - max(height, 0.0) * LAPSE;
+    float patches = 0.6 * cloudy(p, 96, 3, 311u) + 0.4 * cloudy(p, 420, 2, 321u);
+    float trees = smoothstep(0.53, 0.64, patches * 0.80 + climate.g * 0.22 + 0.10 * max(region.g, region.a) - 0.5 * smoothstep(0.30, 0.18, heat)) * smoothstep(0.76, 0.90, flatness);
+    float grass = smoothstep(0.16, 0.36, climate.g) * smoothstep(0.17, 0.26, heat) * smoothstep(0.74, 0.90, flatness);
     vec3 sand = mix(vec3(0.80, 0.74, 0.58), vec3(0.85, 0.66, 0.42), smoothstep(0.6, 0.75, climate.r));
-    vec3 color = mix(sand, mix(vec3(0.62, 0.60, 0.34), vec3(0.42, 0.56, 0.26), smoothstep(0.3, 0.6, climate.g)), plants.b);
+    vec3 color = mix(sand, mix(vec3(0.62, 0.60, 0.34), vec3(0.42, 0.56, 0.26), smoothstep(0.3, 0.6, climate.g)), grass);
     color = mix(color, vec3(0.50, 0.48, 0.40), (1.0 - smoothstep(0.18, 0.32, heat)) * 0.8);
-    color = mix(color, mix(vec3(0.17, 0.33, 0.15), vec3(0.72, 0.36, 0.12), feature.g), plants.a * 0.9);
+    color = mix(color, mix(vec3(0.17, 0.33, 0.15), vec3(0.72, 0.36, 0.12), feature.g), trees * 0.9);
     vec3 cliff = mix(vec3(0.50, 0.45, 0.41), vec3(0.70, 0.36, 0.22), max(region.b, feature.a));
     color = mix(color, cliff, (1.0 - smoothstep(0.74, 0.90, flatness)) * (1.0 - 0.7 * region.g));
     color = mix(color, vec3(0.93, 0.91, 0.88), feature.b);
     color = mix(color, vec3(0.20, 0.18, 0.18), smoothstep(0.15, 0.45, region.r));
     color = mix(color, vec3(0.95, 0.97, 1.0), smoothstep(0.20, 0.12, heat));
-    color *= 0.62 + 0.55 * surface.z * clamp(0.75 - tilt.x * 0.9, 0.0, 1.4);
+    color *= 0.62 + 0.55 * clamp(0.75 + dot(normal.xy, vec2(-0.6, 0.6)), 0.0, 1.5); // Lit from the top left, like a printed map.
     color = mix(color, vec3(1.0, 0.42, 0.08), min(feature.r * 1.6, 1.0));
     vec3 sea = mix(vec3(0.25, 0.56, 0.64), vec3(0.07, 0.20, 0.36), smoothstep(0.0, 90.0, -height));
     sea = mix(sea, vec3(0.80, 0.89, 0.94), smoothstep(0.17, 0.10, climate.r));

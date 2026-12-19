@@ -38,16 +38,30 @@ if(MSVC)
 endif()
 FetchContent_MakeAvailable(raylib JoltPhysics)
 if(MSVC)
+  # Jolt asks for /fp:fast, but with that MSVC 19.52 turns -0.0f into 0.0f, and then multiplying two rotations gives a
+  # wrong result. Precise mode is correct.
+  target_compile_options(Jolt PRIVATE /fp:precise)
+endif()
+if(MSVC)
   set(CMAKE_C_FLAGS_DEBUG "${APP_DEBUG_FLAGS}")
   set(CMAKE_CXX_FLAGS_DEBUG "${APP_DEBUG_FLAGS}")
-  set_source_files_properties(src/terrain.cpp src/ship.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:/O2>")
+  # The same for the parts of the game that work through whole tiles of ground or build models.
+  set_source_files_properties(src/terrain_system.cpp src/planet_renderer.cpp src/physics_world.cpp src/ship.cpp src/reaper.cpp src/world_objects.cpp
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:/O2>")
 endif()
 
-add_executable(MountainFlight src/main.cpp src/terrain.cpp src/terrain.h src/terrain_shaders.h src/flight.h src/world_shaders.h src/plants.h
-  src/ship.cpp src/ship.h src/ship_builder.h src/ship_shaders.h src/parallel.h)
+add_executable(MountainFlight
+  src/main.cpp src/hud.h src/flight_controller.h src/geometry.h src/gpu.h src/scene_view.h
+  src/terrain_system.cpp src/terrain_system.h src/terrain_shaders.h src/world_shaders.h
+  src/planet_renderer.cpp src/planet_renderer.h src/plants.h
+  src/atmosphere_renderer.cpp src/atmosphere_renderer.h src/sky_shaders.h
+  src/physics_world.cpp src/physics_world.h
+  src/world_objects.cpp src/world_objects.h src/props.h
+  src/ship.cpp src/ship.h src/ship_builder.h src/ship_shaders.h
+  src/reaper.cpp src/reaper.h src/reaper_builder.h src/parallel.h)
 target_link_libraries(MountainFlight PRIVATE raylib Jolt)
 target_include_directories(MountainFlight PRIVATE ${joltphysics_SOURCE_DIR} ${raylib_SOURCE_DIR}/src)
-# The ship loads its hull picture from an assets folder next to the program.
+# The ship and the Reaper load their pictures from an assets folder next to the program.
 add_custom_command(TARGET MountainFlight POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets" "$<TARGET_FILE_DIR:MountainFlight>/assets")
 if(MSVC)

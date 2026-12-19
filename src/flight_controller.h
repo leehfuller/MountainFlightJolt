@@ -1,13 +1,16 @@
-// Mouse flying: the mouse tilts the ship and its buttons set the speed. Keyboard turning also goes through here.
-// The chase camera at the end follows the ship.
+// Flying: the mouse tilts the ship and its buttons set the speed. FlightController keeps the ship level with the curve of
+// the planet, and the chase camera at the end follows it.
 #pragma once
 #include "raylib.h"
 #include "raymath.h"
 
+#include "geometry.h"
+
 #include <algorithm>
 #include <cmath>
 
-struct FlightControls {
+class FlightController {
+public:
     static constexpr float START_SPEED = 120.0f;  // m/s
     static constexpr float MAX_SPEED = 6000.0f; // Also the limit of the physics body.
     static constexpr float ACCELERATION = 220.0f; // m/s per second while a mouse button is held...
@@ -43,7 +46,27 @@ struct FlightControls {
         const Vector3 levelUp = Vector3CrossProduct(levelRight(), forward());
         return Vector3Add(Vector3Scale(levelUp, std::cos(roll)), Vector3Scale(levelRight(), std::sin(roll)));
     }
+    // Axes that stay level at the ship. They are carried along as it moves, so a straight course stays straight.
+    LocalFrame frame;
+    void start(Vec3d position, Vec3d heading) {
+        *this = {};
+        frame = LocalFrame::at(position, heading);
+        yaw = 0;
+    }
+    // Speed and direction from the mouse, plus the keyboard thrusters (right, up and forward, -1 to 1), in level axes.
+    Vector3 velocity(Vector3 thrusters, bool boosted) const {
+        Vector3 push = Vector3Add(Vector3Add(Vector3Scale(levelRight(), thrusters.x), Vector3{0, thrusters.y, 0}), Vector3Scale(forward(), thrusters.z));
+        if (Vector3LengthSqr(push) > 0) push = Vector3Scale(Vector3Normalize(push), boosted ? 1500.0f : 245.0f);
+        return Vector3ClampValue(Vector3Add(push, Vector3Scale(forward(), speed)), 0, MAX_SPEED);
+    }
+    // Where the nose points on a compass, 0 to 360 degrees.
+    float heading() const {
+        const Vec3d north = northAt(frame.y), east = cross(north, frame.y), nose = frame.toPlanet({-std::sin(yaw), 0, std::cos(yaw)});
+        const double angle = std::atan2(dot(nose, east), dot(nose, north)) * RAD2DEG;
+        return float(angle < 0 ? angle + 360 : angle);
+    }
 };
+
 
 // Follows behind the ship. It turns a little later than the ship does, which makes turns and climbs visible, and it
 // works with directions instead of positions, so it never falls behind at high speed.
@@ -57,16 +80,16 @@ struct ChaseCamera {
     Vector3 forward{0, 0, 1}, up{0, 1, 0};
     float speed = 0, lift = 0; // Smoothed share of the top speed, and metres added to see over the ground.
 
-    void snap(const FlightControls& flight) { forward = flight.forward(); up = flight.up(); speed = flight.speed / FlightControls::MAX_SPEED; lift = 0; }
+    void snap(const FlightController& flight) { forward = flight.forward(); up = flight.up(); speed = flight.speed / FlightController::MAX_SPEED; lift = 0; }
 
     // heightAt(x, z) is the ground height. Keeps the ground from coming between the camera and the ship.
     template <class HeightAt>
-    Camera3D update(const FlightControls& flight, Vector3 ship, float shipSpeed, float dt, const HeightAt& heightAt) {
+    Camera3D update(const FlightController& flight, Vector3 ship, float shipSpeed, float dt, const HeightAt& heightAt) {
         const float follow = 1 - std::exp(-FOLLOW * dt), slow = 1 - std::exp(-1.8f * dt);
         forward = Vector3Normalize(Vector3Lerp(forward, flight.forward(), follow));
         up = Vector3Lerp(up, flight.up(), follow);
         up = Vector3Normalize(Vector3Subtract(up, Vector3Scale(forward, Vector3DotProduct(up, forward))));
-        speed += (std::sqrt(std::clamp(shipSpeed / FlightControls::MAX_SPEED, 0.0f, 1.0f)) - speed) * slow;
+        speed += (std::sqrt(std::clamp(shipSpeed / FlightController::MAX_SPEED, 0.0f, 1.0f)) - speed) * slow;
 
         const float distance = DISTANCE + SPEED_DISTANCE * speed;
         Vector3 at = Vector3Add(ship, Vector3Add(Vector3Scale(forward, -distance), Vector3Scale(up, HEIGHT)));

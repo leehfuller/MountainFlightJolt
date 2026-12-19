@@ -1,0 +1,37 @@
+// The air: scattered sunlight, the sky, and clouds that know what is in front of them. It also owns the picture that
+// the scene is drawn into, because the clouds need its depth.
+#pragma once
+#include "scene_view.h"
+
+class AtmosphereRenderer {
+public:
+    AtmosphereRenderer(); // Needs an open window. Throws std::runtime_error on failure.
+    ~AtmosphereRenderer();
+    AtmosphereRenderer(const AtmosphereRenderer&) = delete;
+    AtmosphereRenderer& operator=(const AtmosphereRenderer&) = delete;
+
+    // One picture: begin(), all the solid things, drawSky(), all the see-through things, finish().
+    void begin(const SceneView& view);
+    // Adds the sky, and the clouds that are in front of the solid things. Afterwards OpenGL is ready for see-through
+    // things: shaders give colours that are already multiplied by their alpha.
+    void drawSky(const SceneView& view) const;
+    // Puts the picture on the screen. `flash` (0 to 1) reddens the edges.
+    void finish(const SceneView& view, float flash) const;
+    // Gives a shader built on SCENE_GLSL everything it needs about the frame and the air.
+    void apply(const GpuShader& shader, const SceneView& view) const;
+
+private:
+    void resize(int width, int height);
+    void freeTargets();
+    void setRays(const GpuShader& shader, const SceneView& view) const;
+
+    void resolve() const;
+
+    GpuShader airVolume, sky, clouds, composite, present;
+    unsigned sunlight = 0, bounce = 0, volume = 0, noise = 0;
+    unsigned work = 0;                                        // Framebuffer for all the small passes.
+    unsigned sceneBuffer = 0, sceneColor = 0, sceneDepth = 0; // With four samples per pixel.
+    unsigned plainBuffer = 0, plainColor = 0, plainDepth = 0; // The same with one.
+    unsigned cloudColor = 0;
+    int width = 0, height = 0;
+};
