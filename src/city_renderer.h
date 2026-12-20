@@ -30,6 +30,6 @@ private:
     std::vector<Loaded> loaded;
     std::vector<const Loaded*> seen; // In this frame, nearest first.
     const City* shadowed = nullptr;  // Whose shadows are in the map.
-    unsigned shadowMap = 0, shadowBuffer = 0;
+    unsigned shadowMap = 0, shadowBuffer = 0, skins = 0;
     Matrix sunMatrix{};              // From city metres to the shadow map.
 };

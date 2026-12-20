@@ -55,6 +55,7 @@ in vec3 vertexNormal;
 in vec4 vertexColor;        // Open sky, random value, markings, material.
 uniform mat4 axes;
 uniform vec3 offset;        // Ship position relative to the camera.
+uniform vec3 middle;        // Of this part, relative to the ship.
 uniform float thrust;
 out vec3 local;
 out vec3 turnedPos;         // Relative to the ship, in world directions.
@@ -64,7 +65,7 @@ out vec4 look;
 void main() {
     local = vertexPosition;
     if (vertexColor.a > 0.95) local.z -= vertexTexCoord.x * (3.0 + 24.0 * thrust); // Exhaust flames stretch.
-    turnedPos = mat3(axes) * local;
+    turnedPos = middle + mat3(axes) * local;
     normal = mat3(axes) * vertexNormal;
     uv = vertexTexCoord;
     look = vertexColor;
@@ -83,9 +84,11 @@ uniform sampler2D shadowMap;
 uniform mat4 shadow;
 uniform float sunlight;
 uniform float thrust;
+uniform float broken, heat; // 1 for a piece of a wreck, and how much it still glows.
 out vec4 finalColor;
 
 float selfShadow(vec3 n) {
+    if (broken > 0.5) return 1.0;
     vec3 s = (shadow * vec4(turnedPos + n * 0.12, 1.0)).xyz;
     float depth = s.z * 0.5 + 0.5 - 0.0015, lit = 0.0;
     for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
@@ -128,6 +131,11 @@ void main() {
         glow = mix(teal * 0.75, vec3(0.45, 1.6, 1.5), throat) * (0.55 + 1.6 * thrust * throat + 0.45 * thrust) * flicker;
     } else glow = weathered(material, local, uv, look, paint, color, metal, gloss);
 
+    if (broken > 0.5) { // Burnt, with embers along its torn edges. Nothing in it has any power.
+        float soot = grain(local * 0.45 + 3.0), ember = smoothstep(0.56, 0.78, grain(local * 1.3 + vec3(0.0, time * 0.25, 0.0))) * smoothstep(0.35, 0.65, soot);
+        color = mix(color, vec3(0.012, 0.011, 0.010), smoothstep(0.25, 0.60, soot) * 0.88); metal *= 0.5;
+        glow = vec3(3.6, 0.62, 0.07) * ember * heat * heat;
+    }
     float lit = sunlight * selfShadow(n), open = look.r * look.r;
     vec3 middle = normalize(view + sunDir), bounced = reflect(-view, n);
     float facing = max(dot(n, sunDir), 0.0);
@@ -137,7 +145,7 @@ void main() {
     vec3 result = color * light * (1.0 - metal * 0.4);
     result += around * open * (metal * 0.45 * (material == 6 ? vec3(0.6) : color * 1.8) + fresnel * (material == 6 ? 0.8 : 0.22));
     result += sunTint * pow(max(dot(n, middle), 0.0), gloss) * gloss / 60.0 * lit * facing * (0.08 + 0.5 * metal);
-    if (material == 8) glow += vec3(9.0, 8.0, 6.0) * min(lampPower, 1.0); // The searchlights.
+    if (material == 8 && broken < 0.5) glow += vec3(9.0, 8.0, 6.0) * min(lampPower, 1.0); // The searchlights.
     finalColor = finish(result + glow, turnedPos + offset);
 }
 )";
@@ -146,7 +154,8 @@ static const char* const SHIP_SHADOW_VERTEX_SHADER = R"(#version 330
 in vec3 vertexPosition;
 uniform mat4 axes;
 uniform mat4 shadow;
-void main() { gl_Position = shadow * vec4(mat3(axes) * vertexPosition, 1.0); }
+uniform vec3 middle;
+void main() { gl_Position = shadow * vec4(middle + mat3(axes) * vertexPosition, 1.0); }
 )";
 static const char* const SHIP_SHADOW_FRAGMENT_SHADER = R"(#version 330
 void main() {}

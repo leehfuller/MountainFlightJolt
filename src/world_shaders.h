@@ -191,10 +191,17 @@ Streets streetsAt(vec2 q) {
     s.there = bvec2(s.block.r + blockAt(cell + ivec2(to.x, 0)).r > 0.0, s.block.r + blockAt(cell + ivec2(0, to.y)).r > 0.0);
     return s;
 }
+// Where a place is between the pavements around its block, from 0 to 1, and how many metres that is. Builder::fill in cities.cpp does the same.
+vec2 inBlock(vec2 q, out vec2 size) {
+    vec2 c = floor(q / BLOCK), low = c * BLOCK + mix(vec2(8.0), vec2(16.0), lessThan(mod(c, 4.0), vec2(0.5))) + PAVEMENT + 1.5;
+    size = (c + 1.0) * BLOCK - mix(vec2(8.0), vec2(16.0), lessThan(mod(c + 1.0, 4.0), vec2(0.5))) - PAVEMENT - 1.5 - low; return (q - low) / size;
+}
+int bitsOf(vec4 block) { return int(block.b * 255.0 + 0.5); } // The variation times 64, 32 if it is turned, 16 for villas.
+bool plannedHouses(vec4 block) { return (int(block.a * 255.0 + 0.5) & 1) == 0; } // Rows of houses with gardens, as in Builder::houses.
 // 1 on streets, pavements and anything else without earth.
 float paved(Streets s) {
     if ((s.there.x && s.away.x < PAVEMENT) || (s.there.y && s.away.y < PAVEMENT)) return 1.0;
-    return s.kind == 2.0 || s.kind == 3.0 || s.kind == 4.0 || s.kind == 6.0 ? 1.0 : 0.0;
+    return s.kind >= 2.0 && s.kind != 5.0 ? 1.0 : 0.0;
 }
 )"
 // Cities flatten the land. Only for the shaders that make it.
@@ -714,12 +721,21 @@ void main() {
         Streets s = streetsAt((metres / RADIUS * cityPlan).xz * cityRound);
         bool street = any(s.there) && ((s.there.x && s.away.x < PAVEMENT) || (s.there.y && s.away.y < PAVEMENT));
         if (s.kind > 0.0 || street) {
+            vec2 size, p = inBlock((metres / RADIUS * cityPlan).xz * cityRound, size); int variation = bitsOf(s.block) / 64; bool planned = plannedHouses(s.block);
             float kerb = min(s.there.x ? s.away.x : 99.0, s.there.y ? s.away.y : 99.0), leafy = heat > 0.74 ? 3.0 : heat < 0.42 ? 1.0 : 2.0; kind = 0.0;
             bool row = kerb > 0.6 && kerb < 3.6 && (s.kind == 5.0 || s.kind == 4.0 || s.kind == 1.0 || max(s.wide.x, s.wide.y) > 10.0);
             if (row && luck.x < 0.8) kind = leafy;
-            else if (s.kind == 1.0 && kerb > 7.0 && luck.x < 0.34) kind = leafy;
+            else if (s.kind == 1.0 && variation == 1 && kerb > 6.0 && luck.x < 0.75) { // A wood, with the path of its picture left free.
+                const vec2 PATH[9] = vec2[9](vec2(0.10, -0.02), vec2(0.18, 0.12), vec2(0.36, 0.20), vec2(0.43, 0.42), vec2(0.53, 0.51), vec2(0.72, 0.56), vec2(0.82, 0.72), vec2(0.76, 0.88), vec2(0.77, 1.02)); float off = 9.0;
+                for (int i = 0; i < 8; ++i) { vec2 a = p - PATH[i], b = PATH[i + 1] - PATH[i]; off = min(off, length(a - b * clamp(dot(a, b) / dot(b, b), 0.0, 1.0))); } if (off > 0.055) kind = luck.y < 0.25 ? 4.0 : leafy;
+            }
+            else if (s.kind == 1.0 && variation == 2 && kerb > 6.0 && length(p - 0.5) > 0.53 && luck.x < 0.6) kind = leafy;
+            else if (s.kind == 1.0 && variation == 3 && kerb > 7.0 && length(p - vec2(0.5, 0.48)) > 0.30 && luck.x < 0.16) kind = luck.y < 0.5 ? 4.0 : leafy;
+            else if (s.kind == 5.0 && planned) { // In the gardens behind the houses.
+                vec2 m = p * size; if ((bitsOf(s.block) & 32) != 0) { m = m.yx; size = size.yx; } float t = min(m.y, size.y - m.y); if (all(greaterThan(p, vec2(0.0))) && all(lessThan(p, vec2(1.0))) && t > 18.0 && t < size.y * 0.5 - 19.0 && luck.x < 0.16) kind = luck.y < 0.6 ? 4.0 : leafy;
+            }
             else if (s.kind == 5.0 && kerb > 4.0 && kerb < 11.0 && luck.x < 0.22) kind = luck.y < 0.5 ? 4.0 : leafy;
-            cover = s.kind == 1.0 ? 0.3 : 0.0; grass = paved(s) > 0.5 || arid ? 0.0 : 1.0;
+            cover = s.kind == 1.0 && variation == 1 ? 0.3 : 0.0; grass = paved(s) > 0.5 || arid || (s.kind == 5.0 && planned) || (s.kind == 1.0 && variation != 3 && kerb > PAVEMENT) ? 0.0 : s.kind == 1.0 ? 0.6 * smoothstep(0.24, 0.30, length(p - vec2(0.5, 0.48))) : 1.0;
         }
     }
     if (height < -1.5) {

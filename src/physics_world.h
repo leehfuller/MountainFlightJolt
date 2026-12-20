@@ -10,7 +10,7 @@
 #include <memory>
 #include <vector>
 
-enum class Thing { Ship, Ground, Boulder, Crate, Barrel, Pod, Spire, Mast, Enemy, Wreck, Ruin, Arch, Building };
+enum class Thing { Ship, Ground, Boulder, Crate, Barrel, Spire, Mast, Enemy, Wreck, Ruin, Arch, Building, Debris };
 
 struct Pose {
     Vec3d place;                      // The middle, in planet space.
@@ -39,6 +39,7 @@ public:
     void streamCity(const City* city, Vec3d velocity); // Makes the buildings near the ship solid, a district at a time.
     void settle(); // Waits until the ground around the ship is there.
 
+    void ghost(bool on);         // Whether the ship has no body, because it was destroyed. Then it passes through everything.
     void moveShip(Vec3d place);  // Puts it somewhere else, standing still.
     void step(Vec3d velocity);   // One step of 1/60 s in which the ship tries to keep this velocity.
     Vec3d ship() const;
@@ -48,6 +49,7 @@ public:
     // and barrels with variant 1). Spires, masts, wrecks, ruins and arches stand still. Enemies go where moveEnemy() says.
     // size is the radius or half the height, whichever fits the shape. See props.h for the shapes.
     int add(Thing thing, const Pose& pose, float size, int variant = 0);
+    int addDebris(const Pose& pose, Vector3 half, Vector3 velocity, Vector3 spin); // A box that tumbles. It works on the moon and in space as well.
     struct Block { Vector3 at, half; }; // A box along the axes of a frame.
     int addBuilding(Vec3d place, const LocalFrame& frame, const std::vector<Block>& blocks); // Stands still.
     void remove(int id);

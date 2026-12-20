@@ -247,6 +247,7 @@ void PlanetRenderer::useShared(const GpuShader& shader, const TerrainSystem& ter
     // Both textures are always there, even if they are not used. Without them, some drivers translate the shader again, which takes half a second.
     shader.texture("blockMap", SLOT_BLOCKS, city ? city->blockMap : 0);
     shader.texture("cityShadowMap", SLOT_CITY_SHADOW, view.cityShadowMap);
+    shader.texture("citySkins", SLOT_CITY_SKINS, view.citySkins, GL_TEXTURE_2D_ARRAY);
     shader.set("cityShadowOn", view.citySunny ? 1.0f : 0.0f);
     shader.set("cityShadow", view.cityShadow);
     if (city) {

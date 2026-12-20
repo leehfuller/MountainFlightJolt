@@ -42,6 +42,10 @@ A city is a grid of 64 x 64 blocks of 128 m on the plane that touches the planet
 
 `CityPart` goes to the graphics card as it is. `PART_GLSL` in `city_renderer.cpp` and `makeDistrict` in `physics_world.cpp` must place it alike. Buildings become solid in districts of 512 m, at most three per frame. `TerrainSystem::clearAt` includes the roofs; the Reapers fly by it.
 
+`city_skins.h` puts 48 layers into one texture array, in the order of `CitySkin`: 24 pictures from `assets/city`, whose alpha is low where there is glass or water, and 24 painted ones. `skinSize` in `city_renderer.cpp` says how many metres and windows each picture of a wall shows, and walls always get whole windows. A block has four bytes: kind, height, variation with its options, and road with pavement. `garden`, `houses` and `carPark` in `cities.cpp` must agree with `gardens` and `city` in `terrain_shaders.h`.
+
+Depth is logarithmic and only exact at corners, so a large face close below another can show through it. That is why boxes under a gable have a `taper` of 0.9995, which hides their top.
+
 The sun does not move, so the shadows of a city are drawn once, when it becomes the nearest one. `CityRenderer::clear` must be called before a world is deleted.
 
 ## Weather
@@ -75,6 +79,20 @@ What stands on a tile follows from the tile's place and the seed, so it is the s
 `Reaper::swimmer` tells `WaterEffects::follow` where a Leviathan touches the water. That makes spray, and `wake` in `SEA_GLSL` draws the foam trails from its place, direction and turn alone. Its numbers fit the hulls in `leviathan_builder.h`, so change both together.
 
 `ReaperModel::bendLight` puts the ring of the nearest Eclipse into the `SceneView`, and the last shader (`bent` in `sky_shaders.h`) shifts what is behind it. It never takes pixels from things in front, so the cruiser does not show twice.
+
+## Scientists, ground forces and losing the ship
+
+`Ground` in `ground.h` answers the same questions for the planet and for the moon: where the ground is, how steep, how dry, and whether one place sees another. Everything that walks, drives or lands uses it, and nothing of that is in Jolt, except a ball around each tank while the ship is near.
+
+`Expedition::update` runs once per frame. It gets the `Ramp` from `Lander::update` and returns how many people have come on board. Each new camp is in `takeNewCamps`, and `GroundForces::guard` sends somebody there. A scientist is one mesh: every corner belongs to two bones, and `bend` in `scientists.cpp` sets all joints from what the person does.
+
+`GroundUnit::hull`, `turret` and `weapon` give the axes of its three parts. The places where they join are in `KINDS` in `ground_forces.cpp` and have to fit the models in `ground_builder.h`. `ReaperModel::drawPart` draws them with the skin of the interceptor (breed 3 in the shader).
+
+Reapers and tanks may only start to gather plasma while `PlasmaFire::mayCharge` says so. This shared pause, not the reload times, decides how dangerous a crowd is. All they know about the ship is in `Prey`. `Game` collects `takeStrikes` and crashes in `damage`, and `Shield::hit` says whether the ship survives.
+
+`ShipBuilder::cut` marks which triangles belong together, and `sortPieces` puts them next to each other, so a piece of the wreck is a range of the same mesh. While the ship is destroyed, `PhysicsWorld::ghost` takes its body out of all collisions, and it follows the largest piece, because the ground, the camera and the sky all follow the ship. `keepAbove` holds debris over the moon, which has no shapes in Jolt.
+
+To try any of this without flying there: `people.people()[0].place` is the first camp, 1 to 5 km ahead of the start, guarded by a single Stalker.
 
 ## Satellites and the station
 

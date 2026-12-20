@@ -82,6 +82,7 @@ inline void restoreRaylibState(int usedSlots = 24) {
     for (int i = usedSlots; i >= 0; --i) {
         glActiveTexture(GLenum(GL_TEXTURE0 + i));
         glBindTexture(GL_TEXTURE_2D, 0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
         glBindTexture(GL_TEXTURE_3D, 0);
         glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
     }

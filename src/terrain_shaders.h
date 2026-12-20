@@ -339,8 +339,29 @@ void springs(float ring, float flatness, vec4 soilNear, vec4 soilFar, float rock
 // ground is covered, and the light of the street lamps.
 uniform vec3 cityAt;
 uniform mat3 cityAxes;
-float city(float h, float far, vec4 soilNear, vec4 soilFar, float wide, inout vec3 color, inout vec3 bump, out vec3 glow) {
-    float night = smoothstep(0.10, -0.08, sunHere.y); glow = vec3(0.0);
+uniform sampler2DArray citySkins; // The layers are those of CitySkin in cities.h.
+// A layer that repeats every `size` metres. `d` is how far one pixel reaches.
+vec4 skin(int layer, vec2 q, vec2 size, vec4 d) { return textureGrad(citySkins, vec3(q / size, float(layer)), d.xy / size, d.zw / size); }
+// Rows of houses with front gardens, a lane between them, and long gardens behind.
+vec3 gardens(vec2 m, vec2 size, int road, ivec2 block, vec4 d, float px, float soft, float fine) {
+    float t = min(m.y, size.y - m.y), middle = size.y * 0.5, side = step(middle, m.y); vec3 stone = skin(37, m, vec2(8.0), d).rgb;
+    if (t > middle - 4.4) return t > middle - 3.0 ? skin(32 + road, m, vec2(16.0), d).rgb * (0.8 + 0.3 * soft) : stone * (t < middle - 3.2 ? 1.0 : 1.25);
+    float bays = floor((size.x - 3.0) / 3.9), x = (m.x - (size.x - bays * 3.9) * 0.5) / 3.9, plot = floor(x), f = fract(x) * 3.9; bool front = t < 8.0 || t > middle - 9.0;
+    float back = (14.0 + middle - 16.0) * 0.5, far = step(back, t); float r = hash1(ivec2(int(plot), int(side * 2.0 + far)) + block * 64, 851u), r2 = fract(r * 13.0), r3 = fract(r * 37.0);
+    vec3 lawn = mix(vec3(0.085, 0.145, 0.035), vec3(0.15, 0.185, 0.06), r2) * (0.55 + 0.5 * soft + 0.45 * fine);
+    if (front) { lawn = r < 0.55 ? stone * 0.9 : lawn; float gate = t < 8.0 ? t : middle - 4.4 - t; lawn = mix(lawn, vec3(0.045, 0.085, 0.025) * (0.5 + fine), step(gate, 0.7) * step(1.3, f)); }
+    else {
+        float from = far > 0.5 ? middle - 16.0 - t : t - 14.0, deep = back - 14.0; // Metres from the house.
+        if (from < 2.0 + 2.5 * r) lawn = r3 < 0.5 ? stone : skin(38, m, vec2(8.0), d).rgb;
+        else if (r3 < 0.22 && from > deep * 0.45) lawn = mix(vec3(0.10, 0.065, 0.04), vec3(0.07, 0.14, 0.03), step(0.5, fract(t * 1.1)) * (1.0 - smoothstep(0.3, 0.9, px)) + 0.4 * smoothstep(0.3, 0.9, px)) * (0.6 + 0.8 * fine); // Vegetables.
+        else if (f < 0.75 || (r2 > 0.6 && f > 3.1)) lawn = mix(vec3(0.05, 0.09, 0.025), fine > 0.55 ? (r2 < 0.5 ? vec3(0.45, 0.12, 0.22) : vec3(0.42, 0.34, 0.08)) : vec3(0.06, 0.11, 0.03), 0.6) * (0.6 + 0.8 * soft);
+        if (r > 0.55 && from > deep - 2.8 && from < deep - 0.5 && f > 1.7 && f < 3.5) lawn = vec3(0.20, 0.13, 0.075) * (0.8 + 0.4 * r2); // A shed.
+        if (r3 > 0.90 && length(vec2(f - 1.95, from - deep * 0.55)) < 1.3) lawn = vec3(0.02, 0.025, 0.035); // A trampoline.
+    }
+    float fence = min(min(f, 3.9 - f), front ? 9.0 : abs(t - back)); return mix(lawn, front ? stone * 0.6 : vec3(0.19, 0.125, 0.075), smoothstep(0.10 + 0.6 * px, 0.06, fence) * mix(0.8, 0.35, smoothstep(0.1, 0.6, px)));
+}
+float city(float h, float flatness, float far, vec4 soilNear, vec4 soilFar, float wide, inout vec3 color, inout vec3 bump, inout vec3 shine, out vec3 glow) {
+    float night = smoothstep(0.10, -0.08, sunHere.y), pond = 0.0; glow = vec3(0.0);
     vec3 plain = vec3(0.155, 0.150, 0.145) * (0.6 + 0.6 * soilFar.b + 0.4 * wide);
     vec3 off = worldPos - cityAt; vec2 q = vec2(dot(off, cityAxes[0]), dot(off, cityAxes[2])); float px = max(length(dFdx(q)), length(dFdy(q)));
     float blur = cityOn > 0.5 && max(abs(q.x), abs(q.y)) < 4096.0 ? smoothstep(14.0, 60.0, px) : 1.0, cover = far * 0.85;
@@ -348,25 +369,33 @@ float city(float h, float far, vec4 soilNear, vec4 soilFar, float wide, inout ve
     if (blur < 1.0) {
         Streets s = streetsAt(q); vec2 on = vec2(s.there) * smoothstep(vec2(0.5 * px + 0.05), vec2(-0.5 * px - 0.05), s.away), walk = vec2(s.there) * smoothstep(vec2(0.5 * px + 0.1), vec2(-0.5 * px - 0.1), s.away - PAVEMENT);
         float road = max(on.x, on.y), path = max(walk.x, walk.y), here = 0.0;
-        vec3 ground = color;
-        if (s.kind == 2.0) { vec2 t = abs(fract(q / 6.0) - 0.5); ground = vec3(0.34, 0.31, 0.27) * (0.8 + 0.25 * step(0.25, abs(t.x - t.y)) * (1.0 - smoothstep(1.0, 3.0, px))) * (0.75 + 0.5 * soilFar.b); here = 1.0; }
-        else if (s.kind == 3.0) { ground = vec3(0.22, 0.215, 0.21) * (0.75 + 0.5 * soilFar.b); here = 1.0; }
-        else if (s.kind == 4.0) { ground = vec3(0.19, 0.18, 0.165) * (0.7 + 0.6 * soilFar.b); here = 1.0; }
-        else if (s.kind == 6.0) { ground = vec3(0.16, 0.155, 0.15) * (0.6 + 0.8 * soilFar.b); here = 1.0; }
-        else if (s.kind == 1.0) { float loop_ = abs(length(q - (floor(q / BLOCK) + 0.5) * BLOCK) - 26.0); here = smoothstep(2.4 + px, 1.8, loop_); ground = mix(color, vec3(0.40, 0.34, 0.25), here); }
-        // Joints in the pavement, asphalt with patches, and painted lines.
-        vec2 joint = abs(fract(q / 1.5) - 0.5); vec3 slabs = vec3(0.27, 0.26, 0.25) * (0.82 + 0.3 * soilNear.b) * (1.0 - 0.25 * step(0.47, max(joint.x, joint.y)) * (1.0 - smoothstep(0.1, 0.4, px)));
-        vec3 tar = vec3(0.050, 0.051, 0.055) * (0.75 + 0.35 * soilNear.b + 0.45 * soilFar.b);
+        // What each kind of block is covered with. The pictures of parks fill their block, the others repeat a whole number of times.
+        vec4 d = vec4(dFdx(q), dFdy(q)); vec2 size, p = inBlock(q, size), m = p * size; int kind = int(s.kind), bits = bitsOf(s.block), variation = bits / 64, style = int(s.block.a * 255.0 + 0.5) / 16; if (s.block.a == 0.0) style = 1;
+        vec3 ground = color; float mottled = 0.80 + 0.45 * soilFar.b;
+        if (kind > 0 && kind != 5) here = 1.0;
+        if (kind == 1) { vec4 picture = skin(variation, clamp(p, 0.003, 0.997) * size, size, d); ground = picture.rgb * (0.85 + 0.3 * soilNear.b); pond = (1.0 - picture.a) * 0.9 * (1.0 - blur); }
+        else if (kind == 2) ground = skin(4 + variation, m, size / (variation == 1 ? 2.0 : 4.0), d).rgb * mottled;
+        else if (kind == 3) ground = skin(6, m, size / 8.0, d).rgb * mottled * 0.8;
+        else if (kind == 4) { ground = skin(36 + (bits & 3), m, vec2(8.0), d).rgb * mottled; vec2 bed = abs(fract(m / 26.0) - 0.5); if ((bits & 4) != 0) ground = mix(ground, vec3(0.085, 0.14, 0.04) * (0.5 + soilNear.b), step(max(bed.x, bed.y), 0.30)); }
+        else if (kind == 5 && plannedHouses(s.block)) { here = 1.0; bool turned_ = (bits & 32) != 0; ground = gardens(turned_ ? m.yx : m, turned_ ? size.yx : size, style / 4, ivec2(floor(q / BLOCK)), turned_ ? d.yxwz : d, px, soilFar.b, soilNear.b); }
+        else if (kind == 6) ground = skin(34, m, vec2(16.0), d).rgb * mottled * 0.75;
+        else if (kind == 7) { vec2 yard = min(m, size - m); ground = skin(min(yard.x, yard.y) > 13.0 ? 33 : 36 + style % 4, m, vec2(min(yard.x, yard.y) > 13.0 ? 16.0 : 8.0), d).rgb * mottled; }
+        else if (kind == 8) ground = skin(40 + variation, m, size / max(floor(size / vec2(30.0, 32.0) + 0.5), 1.0), d).rgb * mottled;
+        else if (kind == 9) ground = skin(44, m, vec2(32.0), d).rgb * mottled;
+        vec3 slabs = skin(36 + style % 4, q, vec2(8.0), d).rgb * (0.82 + 0.3 * soilFar.b), tar = skin(32 + style / 4, q, vec2(16.0), d).rgb * (0.75 + 0.5 * soilFar.b);
+        vec2 edge = vec2(s.there) * smoothstep(vec2(0.28 + 0.5 * px), vec2(0.22), abs(s.away - 0.12)); slabs = mix(slabs, vec3(0.42, 0.41, 0.39), max(edge.x, edge.y) * 0.7 * (1.0 - smoothstep(0.3, 1.2, px))); // Kerbstones.
         float seen = 1.0 - smoothstep(0.5, 1.6, px), marks = 0.0;
         for (int i = 0; i < 2; ++i) { // Along both directions.
             float a = i == 0 ? s.side.x : s.side.y, t = i == 0 ? q.y : q.x, other = i == 0 ? (s.there.y ? s.away.y : 99.0) : (s.there.x ? s.away.x : 99.0), half_ = i == 0 ? s.wide.x : s.wide.y, mine = i == 0 ? on.x : on.y;
             if (mine < 0.5) continue;
             float line = 0.0, soft = max(px, 0.04), dash = step(fract(t / 9.0), 0.45);
             if (half_ > 10.0) { line = smoothstep(0.14 + soft, 0.14, abs(abs(a) - 0.35)); line = max(line, dash * smoothstep(0.10 + soft, 0.10, abs(mod(abs(a), 3.9)) < 1.9 && abs(a) > 3.0 ? mod(abs(a), 3.9) : 9.0)); } else line = dash * smoothstep(0.10 + soft, 0.10, abs(a));
+            if (half_ < 10.0 && s.kind >= 2.0 && s.kind < 5.0 && other > 6.0) { float e = -(i == 0 ? s.away.x : s.away.y); if (e > 0.2 && e < 0.75 && abs(e - 0.475) > 0.10) tar = mix(tar, vec3(0.62, 0.42, 0.05), 0.8 * seen); } // Double yellow lines.
             if (other < 5.5) line = other > 1.0 && other < 4.6 ? step(fract(a / 1.3), 0.5) : 0.0; // Nothing on crossings but the way for walkers.
             marks = max(marks, line * 0.85);
         }
         tar = mix(tar, vec3(0.55), marks * seen);
+        ground = mix(vec3(0.23, 0.22, 0.20) * mottled, ground, smoothstep(0.70, 0.90, flatness)); // Walls of quays.
         street = mix(mix(ground, slabs, path), tar, road); here = max(here, path);
         // Pools of light below the lamps at the kerb.
         float pool = 0.0;
@@ -378,6 +407,7 @@ float city(float h, float far, vec4 soilNear, vec4 soilFar, float wide, inout ve
         street = mix(street, plain, blur); lamps = mix(lamps, vec3(1.0, 0.60, 0.26) * 0.90 * far, blur); cover = mix(here, cover, blur);
     }
     glow = lamps * night; color = mix(color, street, cover); bump = mix(bump, flatBump(soilNear) * 0.10, cover);
+    shine = max(shine * (1.0 - cover), vec3(pond)); // No flooded fields under the streets.
     return cover;
 }
 )" R"(
@@ -473,7 +503,7 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     if (settled.g > 0.3 && plants.a < 0.5) farmland(h, flatness, soilNear, soilFar, blade, smoothstep(0.35, 0.55, settled.g + 0.1 * vary) * smoothstep(0.90, 0.95, flatness) * smoothstep(2.0, 4.0, h), color, bump);
     if (wild.r > 0.3) paddies(h, flatness, soilNear, blade, smoothstep(0.35, 0.6, wild.r) * smoothstep(3.0, 5.0, h), n, color, bump, shine);
     if (wild.b > 0.3) springs(plants.g, flatness, soilNear, soilFar, rock.x, smoothstep(0.35, 0.6, wild.b + 0.2 * vary), color, bump, shine);
-    vec3 glow = vec3(0.0); float town = city(h, settled.r, soilNear, soilFar, wide, color, bump, glow);
+    vec3 glow = vec3(0.0); float town = city(h, flatness, settled.r, soilNear, soilFar, wide, color, bump, shine, glow);
     shadow = min(mix(shadow, 1.0, town * 0.5), shadowOfCity(worldPos));
 
     vec3 bumped = normalize(n + bump);

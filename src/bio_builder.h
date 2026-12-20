@@ -12,7 +12,7 @@
 
 class BioBuilder {
 public:
-    enum Material { ARMOUR, SINEW, EYE, ENGINE, GILL, ENERGY };
+    enum Material { ARMOUR, SINEW, EYE, ENGINE, GILL, ENERGY, TRACK, STEEL, FISSURE };
 
 protected:
     struct Vertex { Vector3 p, n; Vector2 uv; float edge, random; int material; bool turns; };
@@ -240,7 +240,7 @@ protected:
             std::memcpy(mesh.vertices + i * 3, &v.p, 12);
             std::memcpy(mesh.normals + i * 3, &v.n, 12);
             std::memcpy(mesh.texcoords + i * 2, &v.uv, 8);
-            const unsigned char c[4] = {static_cast<unsigned char>(v.edge * 255), static_cast<unsigned char>(v.random * 255), static_cast<unsigned char>(v.turns ? 255 : 0), static_cast<unsigned char>(v.material * 50)};
+            const unsigned char c[4] = {static_cast<unsigned char>(v.edge * 255), static_cast<unsigned char>(v.random * 255), static_cast<unsigned char>(v.turns ? 255 : 0), static_cast<unsigned char>(v.material * 25)};
             std::memcpy(mesh.colors + i * 4, c, 4);
         }
         return mesh;

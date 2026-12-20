@@ -8,14 +8,37 @@ namespace {
 constexpr int N = City::BLOCKS;
 constexpr float B = float(City::BLOCK);
 constexpr float STREET = 8, AVENUE = 16, PAVEMENT = 4; // Half widths, as in CITY_GLSL_LAYOUT.
-enum Use { NOTHING, PARK, SQUARE, TOWERS, FLATS, HOUSES, INDUSTRY };
+enum Use { NOTHING, PARK, SQUARE, TOWERS, FLATS, HOUSES, INDUSTRY, SHOPS, CARPARK, SITE }; // The shaders know them by number.
+enum BlockBits { TURNED = 32, VILLAS = 16 }; // In the third byte of a block, below its variation.
+constexpr float FLOOR = 3.1f, SHOP = 4.6f, HOUSE = 6.9f, BAY = 3.9f; // Heights of a storey, a shop and a house, and the width of a house.
 
-std::string makeName(std::mt19937& random) {
-    static const char* const FIRST[] = {"Al", "Bar", "Cal", "Dor", "El", "Fen", "Gar", "Hal", "Is", "Jor", "Kel", "Lor", "Mar", "Nor", "Or", "Pel", "Quin", "Ros", "Sol", "Tar", "Ul", "Ver", "Wes", "Yar", "Zan"};
-    static const char* const MIDDLE[] = {"a", "e", "i", "o", "an", "en", "ar", "il", "on", "u"};
-    static const char* const LAST[] = {"dale", "gate", "haven", "mar", "mere", "port", "ria", "stad", "ton", "vale", "wick", "polis", "bay", "dor", "grad", "ford"};
+// Most sound like towns in Britain. Places by the water may be called after it.
+std::string makeName(std::mt19937& random, bool coast) {
+    static const char* const FIRST[] = {"Ash", "Alder", "Barn", "Black", "Bex", "Birk", "Brack", "Brad", "Bram", "Bright", "Brom", "Buck", "Cam", "Carl", "Chelms", "Clif", "Col", "Cran", "Dor", "Dun", "East", "Elm", "Ever", "Farn",
+        "Glou", "Graves", "Guild", "Hart", "Hather", "Hales", "Hunting", "Ips", "Kings", "Knares", "Lang", "Leather", "Lough", "Mal", "Marl", "Middles", "New", "North", "Nor", "Oak", "Old", "Ox", "Peter", "Ply", "Ponte", "Ring", "Rother",
+        "Salis", "Scar", "Shef", "Shrews", "South", "Staf", "Stam", "Stock", "Stour", "Strat", "Sud", "Sunder", "Tam", "Thet", "Thorn", "Tun", "Wake", "Wal", "War", "Wey", "West", "Whit", "Wim", "Win", "Wood", "Wor", "Yar"};
+    static const char* const LAST[] = {"borough", "bourne", "bridge", "brook", "bury", "by", "chester", "combe", "dale", "den", "field", "ford", "gate", "ham", "hampton", "hurst", "leigh", "ley", "mere", "minster", "mouth", "stead", "stoke", "thorpe", "ton", "well", "wich", "wick", "wood", "worth"};
+    static const char* const CELTIC[] = {"Aber", "Caer", "Inver", "Kil", "Kirk", "Lland", "Pen", "Pol", "Strath", "Tre", "Dun", "Glen"};
+    static const char* const CELTIC_LAST[] = {"aeron", "allen", "avon", "clyde", "craig", "dee", "eden", "garth", "gwyn", "keld", "lochy", "marnock", "ness", "noweth", "rhos", "ryn", "taff", "zance", "wen", "more"};
+    static const char* const RIVER[] = {"Arrow", "Avon", "Dart", "Derwent", "Exe", "Nene", "Ouse", "Severn", "Stour", "Tamar", "Tees", "Thames", "Trent", "Tyne", "Wye", "Wharfe"};
+    static const char* const FAR[] = {"Al", "Cal", "Kel", "Lor", "Mar", "Quin", "Sol", "Tar", "Ver", "Zan"};
+    static const char* const FAR_LAST[] = {"adora", "egrad", "ipolis", "amar", "istad", "oria", "ovale", "ador"};
     const auto pick = [&](const auto& from) { return std::string(from[random() % std::size(from)]); };
-    return pick(FIRST) + (random() % 3 ? pick(MIDDLE) : "") + pick(LAST);
+    const unsigned luck = random() % 100;
+    if (luck < 8) return pick(FAR) + pick(FAR_LAST);
+    if (luck < 22) return pick(CELTIC) + pick(CELTIC_LAST);
+    std::string first = pick(FIRST), last = pick(LAST);
+    while (first.back() == last.front() || (first.size() > 5 && last.size() > 5)) last = pick(LAST);
+    const std::string name = first + last;
+    const unsigned extra = random() % 100;
+    if (coast && extra < 14) return name + "-on-Sea";
+    if (coast && extra < 20) return name + " Bay";
+    if (extra < 27) return name + "-upon-" + pick(RIVER);
+    if (extra < 31) return "Great " + name;
+    if (extra < 34) return "Royal " + name;
+    if (extra < 38) return "St " + pick(std::array{"Albans", "Andrews", "Austell", "Davids", "Helens", "Ives", "Neots", "Mawes"});
+    if (extra < 42) return "King's " + pick(std::array{"Lynn", "Norton", "Langley", "Cross", "Worthy", "Heath"});
+    return name;
 }
 
 // Puts buildings on blocks.
@@ -37,6 +60,8 @@ private:
     std::array<uint8_t, N * N> use{};
     std::array<float, N * N> core{};
     std::array<bool, N * N> taken{};
+    std::array<uint8_t, N * N> bits{};
+    int favourite = 0, roads = 0; // The houses that this city has most of, and what its streets and pavements are made of.
 
     float part() { return float(random() >> 8) / 16777216.0f; }
     float between(float a, float b) { return a + (b - a) * part(); }
@@ -47,8 +72,11 @@ private:
         return heights[size_t(j * 256 + i)];
     }
     static float lineWidth(int line) { return line % 4 == 0 ? AVENUE : STREET; }
-    void add(PartShape shape, float x, float z, float bottom, float halfX, float halfZ, float height, float turn, PartLook look, float taper = 1, float twist = 0) {
+    static PartLook skin(int kind, int variation) { return PartLook(int(PartLook::Skin) + kind + variation); }
+    int any() { return int(random() >> 7) % 4; }
+    CityPart& add(PartShape shape, float x, float z, float bottom, float halfX, float halfZ, float height, float turn, PartLook look, float taper = 1, float twist = 0) {
         city.parts.push_back({x, z, bottom, turn, halfX, halfZ, height, part(), taper, twist, float(shape), float(look)});
+        return city.parts.back();
     }
     void beacon(float x, float z, float height) { city.lights.push_back({x, z, height, 3}); }
 
@@ -57,6 +85,8 @@ private:
         const bool village = radius < 1100, old = city.kind == CityKind::Old;
         const Vector2 second{radius * between(-0.55f, 0.55f), radius * between(-0.55f, 0.55f)};
         const float works = part() * 2 * PI;
+        favourite = village ? (part() < 0.5f ? 1 : any()) : int(random() >> 9) % 3;
+        roads = (old && part() < 0.6f ? 3 : int(random() >> 9) % 3) * 4 + (old ? (part() < 0.7f ? 0 : 3) : any());
         for (int j = 0; j < N; ++j) for (int i = 0; i < N; ++i) {
             const float x = (float(i - N / 2) + 0.5f) * B, z = (float(j - N / 2) + 0.5f) * B, away = std::sqrt(x * x + z * z) / radius, way = std::atan2(z, x);
             const float edge = 0.86f + 0.09f * std::sin(way * 3 + works) + 0.06f * std::sin(way * 7 + works * 3);
@@ -76,7 +106,17 @@ private:
             else if (!village && !old && middle > 0.34f + 0.2f * part()) kind = TOWERS;
             else if (middle > (village ? 0.75f : 0.13f) + 0.10f * part()) kind = FLATS;
             else if (!village && std::cos(way - works) > 0.80f && away > 0.40f) kind = INDUSTRY;
+            const float change = part(), where = part();
+            if (kind == FLATS && change < (village || old ? 0.45f : 0.24f)) kind = SHOPS;
+            else if (kind >= TOWERS && kind != HOUSES && !village && change > 0.95f) kind = CARPARK;
+            else if (kind >= TOWERS && !village && !old && change > 0.91f && (kind != HOUSES || where < 0.4f)) kind = SITE;
             use[size_t(j * N + i)] = kind; core[size_t(j * N + i)] = middle;
+            bool coast = false;
+            for (int b = -2; b <= 2 && !coast; ++b) for (int a = -2; a <= 2; ++a) coast = coast || heightAt(x + float(a) * 96, z + float(b) * 96) < -0.5f;
+            int variation = any();
+            if (kind == HOUSES) variation = coast && where < 0.65f ? 3 : where < 0.80f ? favourite : int(random() >> 9) % 3;
+            else if (kind == SQUARE && where < 0.3f) variation = int(city.seed >> 5) % 4;
+            bits[size_t(j * N + i)] = uint8_t(variation * 64 + (part() < 0.5f ? TURNED : 0) + (part() < (village ? 0.6f : 0.18f) + 0.4f * away * away ? VILLAS : 0) + int(random() >> 9) % 16);
         }
         // Great parks of four blocks.
         for (int k = 0; k < int(radius / 900); ++k) {
@@ -89,7 +129,7 @@ private:
     void writeBlocks() {
         for (size_t k = 0; k < use.size(); ++k) {
             city.blocks[k * 4] = uint8_t(use[k] * 255 / 16 + (use[k] ? 1 : 0)); city.blocks[k * 4 + 1] = uint8_t(core[k] * 255);
-            city.blocks[k * 4 + 2] = uint8_t(random() & 255); city.blocks[k * 4 + 3] = 255;
+            city.blocks[k * 4 + 2] = bits[k]; city.blocks[k * 4 + 3] = uint8_t(roads * 16 + 8 + (city.kind == CityKind::Desert || city.kind == CityKind::Future ? 1 : 0));
         }
     }
 
@@ -158,11 +198,13 @@ private:
         const bool future = city.kind == CityKind::Future, desert = city.kind == CityKind::Desert;
         const float size = std::clamp(float(city.radius) / 3000, 0.55f, 1.15f) * (future ? 1.25f : desert ? 0.75f : 1.0f);
         const float h = (45 + 300 * std::pow(middle, 1.5f)) * between(0.55f, 1.30f) * size, narrow = std::min(halfX, halfZ);
-        const PartLook look = future ? oneOf({PartLook::Neon, PartLook::BlueGlass, PartLook::DarkGlass, PartLook::Neon}) : desert ? oneOf({PartLook::BlueGlass, PartLook::Plaster, PartLook::Concrete})
-                                     : oneOf({PartLook::BlueGlass, PartLook::BlueGlass, PartLook::DarkGlass, PartLook::Concrete, PartLook::Stone, PartLook::Stone});
-        const float foot = between(6, 16);
-        add(PartShape::Box, x, z, 0, halfX, halfZ, foot, 0, oneOf({PartLook::Stone, PartLook::DarkGlass, PartLook::Concrete}));
+        const PartLook blue = skin(SKIN_TOWERS, 0), deco = skin(SKIN_TOWERS, 1), teal = skin(SKIN_TOWERS, 2), dark = skin(SKIN_TOWERS, 3);
+        const PartLook look = future ? oneOf({PartLook::Neon, blue, teal, PartLook::Neon}) : desert ? oneOf({teal, PartLook::Plaster, skin(SKIN_FLATS, 1), blue})
+                                     : oneOf({blue, blue, deco, deco, teal, teal, dark, dark, skin(SKIN_FLATS, 1), skin(SKIN_FLATS, 2), PartLook::BlueGlass});
+        const float foot = SHOP;
+        add(PartShape::Box, x, z, 0, halfX, halfZ, foot, 0, look == deco && part() < 0.5f ? skin(SKIN_SHOPS, 3) : skin(SKIN_SHOPS, 1));
         float style = part();
+        if (look == deco) style *= 0.5f; // Those step back like the towers of the thirties, or are plain.
         if (future) style = style * 0.6f + 0.4f;
         float top = h;
         if (style < 0.30f) { // Steps back twice on the way up.
@@ -170,7 +212,7 @@ private:
             add(PartShape::Box, x, z, foot, halfX * a, halfZ * a, h * p - foot, 0, look);
             add(PartShape::Box, x, z, h * p, halfX * b, halfZ * b, h * (q - p), 0, look);
             add(PartShape::Box, x, z, h * q, halfX * c, halfZ * c, h * (1 - q), 0, look);
-            if (look == PartLook::Stone) { add(PartShape::Box, x, z, h, halfX * c * 0.75f, halfZ * c * 0.75f, h * 0.14f, 0, PartLook::Metal, 0.05f); top = h * 1.14f; }
+            if (look == deco) { add(PartShape::Box, x, z, h, halfX * c * 0.75f, halfZ * c * 0.75f, h * 0.14f, 0, PartLook::Metal, 0.05f); top = h * 1.14f; }
             else roofThings(x, z, h, halfX * c, halfZ * c, 0);
         } else if (style < 0.50f) { // A plain slab.
             const bool along = part() < 0.5f;
@@ -183,23 +225,29 @@ private:
         } else if (style < 0.80f) { // Narrower towards the top.
             add(PartShape::Box, x, z, foot, halfX * 0.9f, halfZ * 0.9f, h - foot, 0, look, between(0.45f, 0.72f));
         } else if (style < 0.93f || halfX < 24) { // Turns as it rises.
-            add(PartShape::Twisted, x, z, foot, narrow * 0.74f, narrow * 0.74f, h - foot, between(0, 1.5f), look == PartLook::Stone ? PartLook::BlueGlass : look, between(0.75f, 1.0f), between(0.7f, 1.9f) * (part() < 0.5f ? -1 : 1));
+            add(PartShape::Twisted, x, z, foot, narrow * 0.74f, narrow * 0.74f, h - foot, between(0, 1.5f), look, between(0.75f, 1.0f), between(0.7f, 1.9f) * (part() < 0.5f ? -1 : 1));
         } else { // Twins with a bridge between them.
             const float a = halfX * 0.36f;
             for (const float s : {-1.0f, 1.0f}) add(PartShape::Box, x + s * halfX * 0.56f, z, foot, a, halfZ * 0.6f, h - foot, 0, look);
-            add(PartShape::Box, x, z, h * 0.62f, halfX * 0.25f, halfZ * 0.22f, 9, 0, PartLook::DarkGlass);
+            add(PartShape::Box, x, z, h * 0.62f, halfX * 0.25f, halfZ * 0.22f, 9, 0, look);
         }
         if (h > 150 && part() < 0.6f) { const float mast = between(18, 50); add(PartShape::Cylinder, x, z, top - 2, 1.1f, 1.1f, mast, 0, PartLook::Metal, 0.3f); top += mast - 2; }
         if (top > 120) beacon(x, z, top + 1.5f);
     }
+    // The last box gets a gable instead of its flat top.
+    void openTop() { city.parts.back().taper = 0.9995f; }
     void flats(float x, float z, float halfX, float halfZ, float middle) {
         const bool old = city.kind == CityKind::Old, desert = city.kind == CityKind::Desert;
-        const float h = old ? between(10, 22) : desert ? between(7, 24) : (12 + 46 * middle) * between(0.6f, 1.5f);
-        const PartLook look = old ? oneOf({PartLook::Brick, PartLook::Plaster, PartLook::Stone}) : desert ? PartLook::Plaster : oneOf({PartLook::Concrete, PartLook::Brick, PartLook::Plaster, PartLook::Stone, PartLook::Concrete, PartLook::BlueGlass});
-        add(PartShape::Box, x, z, 0, halfX, halfZ, h, 0, look);
-        if (old) {
+        const float rough = old ? between(8, 18) : desert ? between(7, 24) : (12 + 46 * middle) * between(0.6f, 1.5f);
+        const PartLook look = old ? skin(SKIN_FLATS, part() < 0.6f ? 0 : 3) : desert ? (part() < 0.8f ? PartLook::Plaster : skin(SKIN_FLATS, 2)) : city.kind == CityKind::Future ? skin(SKIN_FLATS, part() < 0.8f ? 1 : 2) : skin(SKIN_FLATS, any());
+        const bool shops = !desert && std::min(halfX, halfZ) > 5 && part() < 0.15f + 0.6f * middle;
+        const float foot = shops ? SHOP : 0.0f, h = foot + std::max(2.0f, std::round((rough - foot) / FLOOR)) * FLOOR;
+        if (shops) add(PartShape::Box, x, z, 0, halfX, halfZ, SHOP, 0, skin(SKIN_SHOPS, old ? (part() < 0.5f ? 0 : 2) : any()));
+        add(PartShape::Box, x, z, foot, halfX, halfZ, h - foot, 0, look);
+        if (old || (!desert && h < 24 && std::min(halfX, halfZ) < 12 && part() < 0.5f)) {
             const bool along = halfZ > halfX;
-            add(PartShape::Gable, x, z, h, (along ? halfX : halfZ) + 0.6f, (along ? halfZ : halfX) + 0.6f, std::min(halfX, halfZ) * 0.8f, along ? 0 : PI / 2, PartLook::Tiles);
+            openTop();
+            add(PartShape::Gable, x, z, h, (along ? halfX : halfZ) + 0.6f, (along ? halfZ : halfX) + 0.6f, std::min(halfX, halfZ) * 0.7f, along ? 0 : PI / 2, PartLook::Tiles).luck = look == skin(SKIN_FLATS, 0) ? 0.1f : 0.9f;
         } else if (desert && part() < 0.14f) add(PartShape::Dome, x, z, h, std::min(halfX, halfZ) * 0.7f, std::min(halfX, halfZ) * 0.7f, std::min(halfX, halfZ) * 0.6f, 0, part() < 0.3f ? PartLook::Gold : PartLook::Plaster);
         else if (part() < 0.2f) add(PartShape::Box, x, z, h, halfX * 0.86f, halfZ * 0.86f, 0.8f, 0, PartLook::Green); // A garden on the roof.
         else roofThings(x, z, h, halfX, halfZ, 0);
@@ -207,8 +255,117 @@ private:
     void house(float x, float z, bool turned) {
         const float a = between(4.2f, 6.0f), b = between(5.5f, 8.5f), h = between(3.2f, 6.4f), turn = turned ? PI / 2 : 0.0f;
         const bool desert = city.kind == CityKind::Desert;
-        add(PartShape::Box, x, z, 0, a, b, h, turn, desert ? PartLook::Plaster : PartLook::House);
-        if (!desert) add(PartShape::Gable, x, z, h, a + 0.5f, b + 0.5f, a * between(0.55f, 0.85f), turn, PartLook::Tiles);
+        add(PartShape::Box, x, z, 0, a, b, desert ? h : 2 * FLOOR, turn, desert ? PartLook::Plaster : skin(SKIN_FLATS, 1));
+    }
+    // Houses wall to wall under one roof, with a chimney for every second one. One with two bays is a villa.
+    void terrace(float x, float z, bool alongZ, int bays, int style) {
+        const float half_ = float(bays) * BAY / 2, turn = alongZ ? PI / 2 : 0.0f, rise = between(2.8f, 3.8f);
+        add(PartShape::Box, x, z, 0, half_, 4.5f, HOUSE, turn, skin(SKIN_HOUSES, style));
+        openTop();
+        add(PartShape::Gable, x, z, HOUSE, 4.9f, half_ + 0.25f, rise, alongZ ? 0 : PI / 2, PartLook::Tiles).luck = (float(style) + 0.1f + 0.8f * part()) / 4;
+        for (int k = bays > 2 ? 1 : 2; k <= bays; k += 2) {
+            const float u = -half_ + float(k) * BAY - (k == bays ? 0.6f : 0.0f);
+            add(PartShape::Box, alongZ ? x : x + u, alongZ ? z + u : z, HOUSE + rise - 1.1f, 0.42f, 0.85f, 2.3f, turn, style == 1 ? PartLook::Stone : style == 2 ? PartLook::Plaster : PartLook::Brick);
+        }
+    }
+    // Four rows of houses, two along the streets and two along a lane in the middle, with gardens in between. The ground shader paints the same.
+    void houses(float left, float low, float wide, float deep, int bit) {
+        const bool alongZ = bit & TURNED, villas = bit & VILLAS;
+        const float L = alongZ ? deep : wide, D = alongZ ? wide : deep;
+        for (const float w : {9.5f, D / 2 - 11.5f, D / 2 + 11.5f, D - 9.5f}) {
+            const auto put = [&](float u, int bays) { terrace(alongZ ? left + w : left + u, alongZ ? low + u : low + w, alongZ, bays, bit / 64); };
+            if (villas) { for (int k = 0; k < 5; ++k) if (part() < 0.88f) put(L * (float(k) + 0.5f) / 5 + between(-2, 2), part() < 0.7f ? 2 : 3); continue; }
+            const int all = int((L - 3) / BAY), gap = part() < 0.75f ? int(between(0.30f, 0.70f) * float(all)) : 0; // Where a path leads through to the gardens.
+            const float from = (L - float(all) * BAY) / 2;
+            if (gap) put(from + float(gap) * BAY / 2, gap);
+            put(from + float(gap + 1 + all) * BAY / 2, all - gap - 1);
+        }
+    }
+    // Shops with flats above them along all four streets, around a yard.
+    void highStreet(float left, float low, float wide, float deep) {
+        const bool old = city.kind == CityKind::Old || city.radius < 1100;
+        for (int side = 0; side < 4; ++side) {
+            const bool alongZ = side > 1;
+            const float depth = 6, L = alongZ ? deep - 4 * depth - 8 : wide;
+            for (float at = 0; at < L - 11;) {
+                const float w = std::min(6.0f * float(2 + int(part() * 3)), L - at), mid = at + w / 2, away = side % 2 ? (alongZ ? wide : deep) - depth : depth;
+                const float x = alongZ ? left + away : left + mid, z = alongZ ? low + 2 * depth + 4 + mid : low + away, turn = alongZ ? PI / 2 : 0.0f;
+                const int floors = old ? 1 + int(part() * 2.4f) : 2 + int(part() * 3), flat = old ? (part() < 0.6f ? 0 : 3) : any();
+                const float top = SHOP + float(floors) * FLOOR;
+                add(PartShape::Box, x, z, 0, w / 2, depth, SHOP, turn, skin(SKIN_SHOPS, old ? (part() < 0.5f ? 0 : 2) : any()));
+                add(PartShape::Box, x, z, SHOP, w / 2, depth, top - SHOP, turn, skin(SKIN_FLATS, flat));
+                if (old || part() < 0.45f) {
+                    openTop();
+                    add(PartShape::Gable, x, z, top, depth + 0.4f, w / 2, depth * between(0.55f, 0.75f), alongZ ? 0 : PI / 2, PartLook::Tiles).luck = flat == 0 ? 0.1f : 0.9f;
+                }
+                else roofThings(x, z, top, w / 2, depth, turn);
+                at += w;
+            }
+        }
+    }
+    void park(float x, float z, bool alongZ) { // A car that stays.
+        city.cars.push_back({x, z, 1, alongZ ? 1.0f : 0.0f, part() < 0.5f ? 1e-6f : -1e-6f, 0.5f, 0, part() * 0.87f}); // Those above are lorries.
+    }
+    void carPark(float left, float low, float wide, float deep, float middle, int variation) {
+        if (middle > 0.40f && city.kind != CityKind::Old) { // With many storeys.
+            const float x = left + wide / 2, z = low + deep / 2, a = wide * 0.42f, b = deep * 0.36f;
+            const int levels = 4 + int(part() * 4);
+            add(PartShape::Box, x, z, 0, a * 0.80f, b * 0.80f, float(levels) * 3, 0, PartLook::Dark);
+            for (int k = 1; k <= levels; ++k) add(PartShape::Box, x, z, float(k) * 3 - 0.5f, a, b, 1.3f, 0, skin(SKIN_CARPARKS, 1));
+            for (const float s : {-1.0f, 1.0f}) add(PartShape::Box, x + s * (a - 3), z - s * (b - 3), 0, 3.2f, 3.2f, float(levels) * 3 + 4, 0, skin(SKIN_FLATS, 2));
+            return;
+        }
+        const int nx = std::max(int(std::lround(wide / 30)), 1), nz = std::max(int(std::lround(deep / 32)), 1) * 2; // As in the ground shader.
+        for (int b = 0; b < nz; ++b) for (int a = 0; a < nx * 12; ++a) for (const float y : {2.5f, 13.5f}) if (part() < 0.25f + 0.5f * middle + 0.1f * float(variation))
+            park(left + (float(a) + 0.5f) * wide / float(nx * 12), low + (float(b) + y / 16) * deep / float(nz), true);
+        add(PartShape::Box, left + 3, low + 3, 0, 1.6f, 1.6f, 2.6f, 0, PartLook::Metal);
+    }
+    // A building that is not finished yet, with its crane.
+    void site(float left, float low, float wide, float deep, float middle) {
+        const float x = left + wide * between(0.40f, 0.60f), z = low + deep * between(0.40f, 0.60f), a = between(11, 17), b = between(11, 17);
+        const PartLook board = skin(SKIN_SITES, 3);
+        for (const float s : {-1.0f, 1.0f}) { // The fence has a gate on one side.
+            add(PartShape::Box, left + wide / 2 + s * (wide / 2 - 0.3f), low + deep / 2, 0, 0.08f, deep / 2 - 0.4f, 2.4f, 0, board);
+            if (s < 0) add(PartShape::Box, left + wide / 2, low + 0.3f, 0, wide / 2 - 0.4f, 0.08f, 2.4f, 0, board);
+            else for (const float t : {-1.0f, 1.0f}) add(PartShape::Box, left + wide / 2 + t * (wide / 4 + 2), low + deep - 0.3f, 0, wide / 4 - 2.4f, 0.08f, 2.4f, 0, board);
+        }
+        const int floors = 3 + int((2 + 22 * middle) * between(0.5f, 1.2f)), clad = int(float(floors) * between(0.2f, 0.7f));
+        const float top = float(floors) * 3.6f;
+        if (clad > 0) add(PartShape::Box, x, z, 0, a + 0.8f, b + 0.8f, float(clad) * 3.6f, 0, skin(SKIN_SITES, 2));
+        for (int k = clad; k <= floors; ++k) add(PartShape::Box, x, z, float(k) * 3.6f, a, b, 0.35f, 0, PartLook::Concrete).luck = 0.3f;
+        for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) if (i % 3 == 0 || j % 3 == 0) add(PartShape::Box, x + (float(i) / 1.5f - 1) * (a - 0.6f), z + (float(j) / 1.5f - 1) * (b - 0.6f), 0, 0.35f, 0.35f, top + (part() < 0.5f ? 1.6f : 0), 0, PartLook::Concrete);
+        add(PartShape::Box, x, z, 0, a * 0.28f, b * 0.28f, top + 5, 0, PartLook::Concrete);
+        const float cx = x + a + 5, cz = z + between(-0.5f, 0.5f) * b, high = top + between(16, 28), way = between(0, 2 * PI), c = std::cos(way), s = std::sin(way);
+        add(PartShape::Box, cx, cz, 0, 3, 3, 1, 0, PartLook::Concrete);
+        add(PartShape::Box, cx, cz, 1, 1.0f, 1.0f, high, 0, PartLook::Truss);
+        add(PartShape::Box, cx + c * 24, cz + s * 24, high, 25, 0.8f, 1.6f, way, PartLook::Truss);
+        add(PartShape::Box, cx - c * 8.5f, cz - s * 8.5f, high, 7.5f, 0.8f, 1.2f, way, PartLook::Truss);
+        add(PartShape::Box, cx - c * 13.5f, cz - s * 13.5f, high - 2.6f, 1.6f, 1.2f, 3.4f, way, PartLook::Concrete);
+        add(PartShape::Box, cx, cz, high + 1.4f, 0.8f, 0.8f, 7, way, PartLook::Truss, 0.3f);
+        add(PartShape::Box, cx + c * 2 - s * 1.7f, cz + s * 2 + c * 1.7f, high - 1.9f, 1.2f, 0.9f, 2.4f, way, PartLook::DarkGlass);
+        const float hook = between(12, 40);
+        add(PartShape::Box, cx + c * hook, cz + s * hook, high - 14, 0.06f, 0.06f, 14, way, PartLook::Dark);
+        add(PartShape::Box, cx + c * hook, cz + s * hook, high - 15, 2.2f, 0.6f, 1, way, PartLook::Metal);
+        beacon(cx, cz, high + 9); beacon(cx + c * 48, cz + s * 48, high + 2.5f);
+        for (int k = 0; k < 4; ++k) { // Cabins for the builders, and what they build with.
+            add(PartShape::Box, left + 8 + float(k % 2) * 8, low + 5, float(k / 2) * 2.7f, 3.6f, 1.4f, 2.6f, 0, PartLook::Metal);
+            add(PartShape::Box, left + wide * between(0.1f, 0.9f), low + deep * between(0.86f, 0.94f), 0, between(1, 3), between(0.8f, 1.6f), between(0.6f, 1.8f), between(0, PI), oneOf({PartLook::Brick, PartLook::Concrete, PartLook::Metal}));
+        }
+    }
+    // Hedges and round bushes stand where the picture of the garden has them.
+    void garden(float left, float low, float wide, float deep, int variation) {
+        const auto bush = [&](float u, float v, float r) { add(PartShape::Dome, left + u * wide, low + v * deep, 0, r, r, r * 1.5f, 0, PartLook::Green); };
+        if (variation == 0) {
+            for (const float u : {0.0f, 1.0f}) for (const float v : {0.0f, 1.0f}) {
+                const auto at = [](float side, float t) { return side > 0 ? 1 - t : t; };
+                const auto hedge = [&](float u0, float u1, float v0, float v1) { add(PartShape::Box, left + at(u, (u0 + u1) / 2) * wide, low + at(v, (v0 + v1) / 2) * deep, 0, (u1 - u0) / 2 * wide, (v1 - v0) / 2 * deep, 1.7f, 0, PartLook::Green); };
+                hedge(0.015f, 0.052f, 0.06f, 0.43f); hedge(0.43f, 0.462f, 0.03f, 0.43f); hedge(0.12f, 0.43f, 0.015f, 0.046f); hedge(0.02f, 0.46f, 0.403f, 0.432f);
+                bush(at(u, 0.433f), at(v, 0.222f), 2.9f); bush(at(u, 0.228f), at(v, 0.413f), 2.9f); bush(at(u, 0.05f), at(v, 0.368f), 2.9f); bush(at(u, 0.40f), at(v, 0.035f), 2.9f);
+            }
+            bush(0.5f, 0.518f, 4.6f);
+        } else if (variation == 2) {
+            for (const Vector2 p : {Vector2{0.5f, 0.085f}, Vector2{0.5f, 0.915f}, Vector2{0.072f, 0.5f}, Vector2{0.925f, 0.5f}}) bush(p.x, p.y, 2.8f);
+        }
     }
 
     void fill(int i, int j) {
@@ -221,6 +378,13 @@ private:
         // A lamp post every 64 m on two sides, which is what is seen from above at night.
         const float white = kind == TOWERS ? 1.0f : 0.0f;
         for (int n = 0; n < 2; ++n) { city.lights.push_back({x0 + 8, z0 + 32 + 64 * float(n), 9, white}); city.lights.push_back({x0 + 32 + 64 * float(n), z0 + 8, 9, white}); }
+        const int bit = bits[k], variation = bit / 64;
+        if (kind == HOUSES || kind == SHOPS || kind == FLATS) for (int side = 0; side < 4; ++side) { // Cars along the kerb.
+            const int line = side < 2 ? i + side : j + side - 2;
+            if (line % 4 == 0) continue;
+            const float kerb = (side < 2 ? x0 : z0) + (side % 2 ? B - STREET + 1.25f : STREET - 1.25f);
+            for (float t = 22; t < B - 22; t += 6.2f) if (part() < 0.22f) park(side < 2 ? kerb : x0 + t, side < 2 ? z0 + t : kerb, side < 2);
+        }
         const auto lots = [&](int nx, int nz, float space, const auto& build) {
             for (int b = 0; b < nz; ++b) for (int a = 0; a < nx; ++a) {
                 const float w = wide / float(nx), d = deep / float(nz);
@@ -233,12 +397,18 @@ private:
             lots(nx, nz, 3.5f, [&](float x, float z, float a, float b) { if (part() < 0.93f) tower(x, z, a, b, middle); });
             if (part() < 0.6f) city.lights.push_back({(left + right) / 2, (low + high) / 2, 30, 2});
         } else if (kind == FLATS) {
-            if (part() < 0.35f && city.kind != CityKind::Old) { // Around a courtyard.
+            if (part() < (city.kind == CityKind::Old ? 1.0f : 0.35f)) { // Around a courtyard.
                 const float t = 8;
                 flats(left + t, (low + high) / 2, t, deep / 2, middle); flats(right - t, (low + high) / 2, t, deep / 2, middle);
                 flats((left + right) / 2, low + t, wide / 2 - 2 * t - 2, t, middle); flats((left + right) / 2, high - t, wide / 2 - 2 * t - 2, t, middle);
             } else lots(2 + int(part() * 2), 2 + int(part() * 2), between(1.5f, 4), [&](float x, float z, float a, float b) { if (part() < 0.92f) flats(x, z, a, b, middle); });
-        } else if (kind == HOUSES) {
+        } else if (kind == HOUSES && city.kind != CityKind::Desert && city.kind != CityKind::Future) houses(left, low, wide, deep, bit);
+        else if (kind == SHOPS && city.kind != CityKind::Desert) highStreet(left, low, wide, deep);
+        else if (kind == SHOPS) lots(4, 3, 2, [&](float x, float z, float a, float b) { flats(x, z, a, b, middle); });
+        else if (kind == CARPARK) carPark(left, low, wide, deep, middle, variation);
+        else if (kind == SITE) site(left, low, wide, deep, middle);
+        else if (kind == PARK) garden(left, low, wide, deep, variation);
+        else if (kind == HOUSES) {
             const int n = 4;
             for (int a = 0; a < n; ++a) for (int b = 0; b < 2; ++b) if (part() < 0.88f)
                 house(left + (float(a) + 0.5f) * wide / float(n) + between(-2, 2), b ? high - 19 + between(-2, 2) : low + 19 + between(-2, 2), part() < 0.35f);
@@ -246,15 +416,20 @@ private:
         } else if (kind == INDUSTRY) {
             const float luck = part();
             if (luck < 0.55f) lots(1, 2, 5, [&](float x, float z, float a, float b) {
-                const float h = between(9, 17); add(PartShape::Box, x, z, 0, a, b, h, 0, PartLook::Metal);
+                const float h = between(10, 14); add(PartShape::Box, x, z, 0, a, b, h, 0, skin(SKIN_INDUSTRY, variation % 2 * 2));
                 for (int s = -2; s <= 2; ++s) add(PartShape::Box, x + float(s) * a * 0.36f, z, h, 1.6f, b * 0.8f, 1.4f, 0, PartLook::DarkGlass);
             });
             else if (luck < 0.82f) lots(3, 3, 3, [&](float x, float z, float a, float b) {
                 const float r = std::min(a, b); if (part() < 0.85f) { const float h = between(10, 20); add(PartShape::Cylinder, x, z, 0, r, r, h, 0, PartLook::Metal); add(PartShape::Dome, x, z, h, r, r, r * 0.25f, 0, PartLook::Metal); }
             });
-            else {
-                add(PartShape::Box, (left + right) / 2, (low + high) / 2, 0, wide * 0.42f, deep * 0.28f, 26, 0, PartLook::Brick);
-                for (const float s : {-0.25f, 0.0f, 0.25f}) { const float h = between(70, 105); add(PartShape::Cylinder, left + wide * (0.5f + s), high - 10, 0, 3.6f, 3.6f, h, 0, PartLook::Concrete, 0.6f); beacon(left + wide * (0.5f + s), high - 10, h + 1); }
+            else if (variation > 1) { // Where concrete is mixed.
+                add(PartShape::Box, left + wide * 0.32f, (low + high) / 2, 0, wide * 0.26f, deep * 0.32f, 24, 0, skin(SKIN_INDUSTRY, 3));
+                for (int n = 0; n < 4; ++n) { const float z = low + deep * (0.2f + 0.2f * float(n)); add(PartShape::Cylinder, left + wide * 0.76f, z, 0, 8, 8, 30, 0, PartLook::Concrete); add(PartShape::Cylinder, left + wide * 0.76f, z, 30, 8, 8, 4, 0, PartLook::Metal, 0.3f); }
+                add(PartShape::Box, left + wide * 0.66f, (low + high) / 2, 34, 1.6f, deep * 0.36f, 3, 0, PartLook::Metal);
+            } else {
+                add(PartShape::Box, (left + right) / 2, (low + high) / 2, 0, wide * 0.42f, deep * 0.28f, 24, 0, skin(SKIN_INDUSTRY, 1));
+                for (int n = 0; n < 5; ++n) add(PartShape::Gable, left + wide * (0.5f + 0.168f * float(n - 2)), (low + high) / 2, 24, wide * 0.084f, deep * 0.28f, 5, 0, PartLook::Tiles).luck = 0.1f;
+                for (const float s : {-0.25f, 0.0f, 0.25f}) { const float h = between(70, 105); add(PartShape::Cylinder, left + wide * (0.5f + s), high - 10, 0, 3.6f, 3.6f, h, 0, PartLook::Brick, 0.6f); beacon(left + wide * (0.5f + s), high - 10, h + 1); }
             }
         } else if (kind == SQUARE && part() < 0.4f) {
             const float x = (left + right) / 2, z = (low + high) / 2;
@@ -359,7 +534,7 @@ void Cities::choose(uint32_t seed, const std::function<double(Vec3d)>& height, c
         c.x = f.x * std::cos(turn) + f.z * std::sin(turn); c.z = cross(c.x, up);
         c.kind = here.heat > 0.58f && here.wet < 0.40f ? CityKind::Desert : size == 2 ? CityKind::Old : part(random) < (size == 0 ? 0.30 : 0.15) ? CityKind::Future : size == 1 && part(random) < 0.5 ? CityKind::Old : CityKind::Modern;
         std::mt19937 letters(c.seed);
-        c.name = makeName(letters);
+        do c.name = makeName(letters, dry < 0.97); while (std::any_of(list.begin(), list.end(), [&](const City& other) { return other.name == c.name; }));
         list.push_back(std::move(c));
     }
 }

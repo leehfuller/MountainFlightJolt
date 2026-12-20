@@ -1,15 +1,20 @@
 // MountainFlight: C++20 / raylib 6.2 / Jolt Physics 5.6
-// Fly a salvage ship around a whole planet and its moon, rescue people, and keep an eye on the Reapers.
+// Fly a salvage ship around a whole planet and its moon, rescue the scientists, and stay clear of the Reapers.
 #include "city_renderer.h"
 #include "frame_timer.h"
+#include "ground_forces.h"
 #include "hud.h"
+#include "landing.h"
 #include "moon_renderer.h"
 #include "physics_world.h"
 #include "planet_renderer.h"
 #include "satellites.h"
+#include "scientists.h"
 #include "sea_life.h"
+#include "shield.h"
 #include "ship.h"
 #include "weather.h"
+#include "wreckage.h"
 
 #include <cstdio>
 #include <cstring>
@@ -81,19 +86,26 @@ Start findStart(const TerrainSystem& terrain, uint32_t seed) {
 struct World {
     TerrainSystem terrain;
     Moon moon;
+    Ground ground;
     Start start;
     PhysicsWorld physics;
     WorldObjects objects;
     ReaperPack reapers;
+    PlasmaFire fire;
+    Expedition people;
+    GroundForces forces;
     Satellites satellites;
     WeatherSystem weather;
-    explicit World(uint32_t seed) : terrain(seed), moon(seed), start(findStart(terrain, seed)), physics(terrain, moon.shape), objects(terrain, seed), reapers(terrain, seed, start.position, start.heading), satellites(seed, start.position, start.heading), weather(seed, start.position, start.heading) {
+    explicit World(uint32_t seed) : terrain(seed), moon(seed), ground{terrain, moon}, start(findStart(terrain, seed)), physics(terrain, moon.shape), objects(terrain, seed), reapers(terrain, seed, start.position, start.heading), fire(ground, seed), people(ground, seed), forces(ground, seed), satellites(seed, start.position, start.heading), weather(seed, start.position, start.heading) {
         terrain.prepare(start.position * (PLANET_RADIUS + START_HEIGHT + 600));
         // The small details are known now, so the height can be exact: over the highest ground of the first kilometre.
-        double ground = 0;
-        for (double d = 0; d < 1200; d += 50) ground = std::max(ground, terrain.heightAt(start.position + start.heading * (d / PLANET_RADIUS)) - d * 0.08);
-        start.position = start.position * (PLANET_RADIUS + ground + START_HEIGHT);
-        objects.placeSurvivors(start.position, start.heading);
+        double high = 0;
+        for (double d = 0; d < 1200; d += 50) high = std::max(high, terrain.heightAt(start.position + start.heading * (d / PLANET_RADIUS)) - d * 0.08);
+        start.position = start.position * (PLANET_RADIUS + high + START_HEIGHT);
+        people.place(start.position, start.heading);
+        bool first = true;
+        for (const Vec3d& camp : people.takeNewCamps()) forces.guard(camp, std::exchange(first, false));
+        forces.patrol(start.position, start.heading);
     }
 };
 
@@ -162,6 +174,9 @@ private:
     MoonRenderer moonRenderer;
     ShipModel ship;
     ReaperModel reaperModel;
+    GroundForcesModel forcesModel;
+    ScientistModel scientistModel;
+    ShieldModel shieldModel;
     SatelliteModel satelliteModel;
     RainRenderer rain;
     SeaLife seaLife;
@@ -171,6 +186,12 @@ private:
     FlightController flight;
     ChaseCamera chase;
     Hud hud;
+    Lander lander;
+    Shield shield;
+    Wreckage wreck;
+    bool destroyed = false;
+    float untilNext = 0; // Seconds until there is another ship.
+    Vec3d lastPlace, lastCourse; // Where the ship was destroyed, and which way it flew.
     FrameTimer timer;
     Sharpness sharpness;
     std::random_device randomSeed;
@@ -195,6 +216,12 @@ private:
         moonRenderer.prepare(place);
         flight.start(place, heading);
         world->physics.moveShip(place);
+        world->physics.ghost(false);
+        destroyed = false;
+        lander.reset();
+        shield.fill(6);
+        world->fire.clear();
+        world->fire.holdFire(14);
         streamColony();
         for (int i = 0; i < 40; ++i) world->physics.streamCity(world->terrain.cities().near(place, 1500), {});
         world->physics.settle();
@@ -214,6 +241,44 @@ private:
         chase.snap(flight);
         sunlight = world->moon.sunlightAt(place);
         landed = nullptr;
+    }
+    void damage(float amount, Vec3d from) {
+        if (destroyed) return;
+        const Vector3 to = flight.frame.toLocal(from - world->physics.ship()), nose = flight.forward(), up = flight.up();
+        if (!shield.hit(amount, {Vector3DotProduct(to, Vector3CrossProduct(up, nose)), Vector3DotProduct(to, up), Vector3DotProduct(to, nose)})) destroy();
+    }
+    void destroy() {
+        destroyed = true;
+        untilNext = 8;
+        lastPlace = world->physics.ship();
+        lastCourse = flight.frame.toPlanet({-std::sin(flight.yaw), 0, std::cos(flight.yaw)});
+        const Vector3 nose = flight.forward(), up = flight.up(), left = Vector3CrossProduct(up, nose);
+        const Vector3 x = toFloat(flight.frame.toPlanet(left)), y = toFloat(flight.frame.toPlanet(up)), z = toFloat(flight.frame.toPlanet(nose));
+        const Quaternion turn = QuaternionFromMatrix({x.x, y.x, z.x, 0, x.y, y.y, z.y, 0, x.z, y.z, z.z, 0, 0, 0, 0, 1});
+        world->physics.ghost(true);
+        wreck.explode(world->physics, world->objects, ship, lastPlace, {lastPlace, turn}, flight.frame.toPlanet(flight.velocity({}, false, altitudeOf(lastPlace) < 0)), randomSeed());
+        lander.reset();
+        flight.speed = 0;
+        shake = flash = 1;
+        hud.say("", WHITE);
+    }
+    // A new one, a little way back from where the last one was lost, so that its wreck lies ahead.
+    void nextShip() {
+        const Ground& ground = world->ground;
+        const Vec3d up = upFrom(lastPlace);
+        const bool high = ground.above(lastPlace) > 5000;
+        Vec3d place = lastPlace;
+        if (!high) {
+            place = ground.on(lastPlace - lastCourse * 1600 + up * 300);
+            double top = ground.above(place); // Zero here, and then how much higher the ground on the way is.
+            for (int i = 0; i <= 12; ++i) { const Vec3d p = lastPlace - lastCourse * (1600.0 - 160 * i); top = std::max(top, length(ground.on(p) - (nearMoon(p) ? MOON_PLACE : Vec3d{})) - length(place - (nearMoon(p) ? MOON_PLACE : Vec3d{}))); }
+            place = ground.on(place, top + 260);
+        }
+        goTo(place, lastCourse);
+        if (!high) flight.pitch = -0.12f;
+        chase.snap(flight);
+        sunlight = ground.sunlight(place);
+        hud.say("SHIELD AT FULL POWER", {110, 220, 255, 255});
     }
     void streamColony() { // Makes the buildings of a colony solid when the ship comes near.
         const Vec3d at = world->physics.ship();
@@ -235,6 +300,7 @@ private:
         drawnWorld = nullptr;
         solidColony = landed = nullptr;
         moonRenderer.show(nullptr);
+        wreck.forget();
         world.reset(); // First free the old world: two of them may not fit in graphics memory.
         world = std::make_unique<World>(seed);
         moonRenderer.show(&world->moon);
@@ -285,6 +351,12 @@ private:
     void keys() {
         if (IsKeyPressed(KEY_F1)) showHelp = !showHelp;
         if (IsKeyPressed(KEY_F11)) { toggleFullScreen(); settling = 3; }
+        if (IsKeyPressed(KEY_L) && !destroyed) {
+            const char* why = "";
+            if (!lander.flying()) lander.takeOff(flight);
+            else if (Lander::possible(world->ground, world->physics.ship(), why)) lander.land();
+            else hud.say(why, {255, 206, 84, 255});
+        }
         if (IsKeyPressed(KEY_V)) fromBridge = !fromBridge;
         if (IsKeyPressed(KEY_R)) restart();
         if (IsKeyPressed(KEY_T)) {
@@ -313,12 +385,28 @@ private:
         Vector2 mouse = GetMouseDelta();
         if (!IsWindowFocused()) settling = 3;
         if (settling > 0) { --settling; mouse = {}; }
-        flight.update(mouse, IsMouseButtonDown(MOUSE_BUTTON_LEFT), IsMouseButtonDown(MOUSE_BUTTON_RIGHT), held(KEY_D, KEY_RIGHT) - held(KEY_A, KEY_LEFT), pair(KEY_UP, KEY_DOWN), dt);
+        if (!lander.flying() && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsKeyPressed(KEY_W) || IsKeyPressed(KEY_SPACE))) lander.takeOff(flight);
+        const bool steered = !destroyed && lander.flying();
+        if (!lander.flying()) chase.look(mouse);
+        if (steered) flight.update(mouse, IsMouseButtonDown(MOUSE_BUTTON_LEFT), IsMouseButtonDown(MOUSE_BUTTON_RIGHT), held(KEY_D, KEY_RIGHT) - held(KEY_A, KEY_LEFT), pair(KEY_UP, KEY_DOWN), dt);
         boosted = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
         PhysicsWorld& physics = world->physics;
         const bool underWater = altitudeOf(physics.ship()) < 0;
         if (underWater) flight.drag(dt);
-        const Vector3 wanted = flight.velocity({pair(KEY_E, KEY_Q), pair(KEY_SPACE, KEY_C), pair(KEY_W, KEY_S)}, boosted, underWater);
+        Vector3 wanted = !steered ? Vector3{} : flight.velocity({pair(KEY_E, KEY_Q), pair(KEY_SPACE, KEY_C), pair(KEY_W, KEY_S)}, boosted, underWater);
+        if (destroyed) { // There is nobody to steer, so the view follows what is left.
+            const Vec3d to = wreck.empty() ? Vec3d{} : wreck.middle(physics) - physics.ship();
+            wanted = Vector3ClampValue(flight.frame.toLocal(to * 3), 0, 900);
+            flight.roll *= std::exp(-1.5f * dt);
+            flight.pitch += (-0.30f - flight.pitch) * (1 - std::exp(-0.8f * dt));
+            untilNext -= dt;
+        } else {
+            // Slow and low beside somebody who waits, the ship lands by itself.
+            const Scientist* person = world->people.nearest(physics.ship());
+            const char* why = "";
+            if (lander.flying() && lander.rested() && Vector3Length(wanted) < 35 && world->ground.above(physics.ship()) < 80 && person && length(person->place - physics.ship()) < 500 && Lander::possible(world->ground, physics.ship(), why)) lander.land();
+            wanted = lander.steer(flight, world->ground, physics.ship(), wanted, dt);
+        }
         shipSpeed = Vector3Length(wanted);
         const float cruise = float(FlightController::cruise(physics.ship())); // Far out, the same speed carries it further.
         const Vec3d course = flight.frame.toPlanet(wanted) * cruise;
@@ -329,12 +417,16 @@ private:
         physics.streamCity(world->terrain.cities().near(physics.ship(), 2500 + shipSpeed), flight.frame.toPlanet(wanted));
         timer.mark("new ground");
         for (accumulator = std::min(accumulator + dt, 0.2); accumulator >= PhysicsWorld::STEP; accumulator -= PhysicsWorld::STEP) {
-            world->reapers.step(physics, physics.ship(), float(PhysicsWorld::STEP));
+            const Prey prey{physics.ship(), course, !destroyed};
+            world->reapers.step(physics, world->fire, prey, float(PhysicsWorld::STEP));
+            world->forces.step(physics, world->fire, prey, float(PhysicsWorld::STEP));
+            world->fire.step(prey, float(PhysicsWorld::STEP));
             world->satellites.step(physics, physics.ship(), float(PhysicsWorld::STEP));
             physics.step(course);
             flight.level(physics.ship(), float(PhysicsWorld::STEP));
         }
         timer.mark("physics");
+        if (destroyed && untilNext <= 0) { nextShip(); return; }
         shake = std::max(shake, 0.55f * water.update(world->terrain, physics.ship(), flight.frame.toPlanet(wanted), flight.frame.toPlanet(flight.forward()), dt));
     }
 
@@ -342,21 +434,32 @@ private:
         sinceImpact += dt;
         shake *= std::exp(-3.5f * dt);
         flash *= std::exp(-3 * dt);
+        if (!destroyed) shield.update(dt);
         for (const Impact& hit : world->physics.takeImpacts()) {
             const bool withShip = hit.a == Thing::Ship || hit.b == Thing::Ship;
             const float strength = std::clamp(hit.speed / (withShip ? 220.0f : 40.0f), 0.05f, 1.0f);
             if (withShip) {
+                if (destroyed || (!lander.flying() && hit.speed < 60)) continue;
                 if (sinceImpact < 0.2f) continue; // Sliding along the ground is one long impact.
                 sinceImpact = 0;
                 shake = std::max(shake, strength);
                 flash = std::max(flash, strength - 0.1f);
                 flight.speed *= 1 - 0.55f * strength;
+                damage(std::clamp((hit.speed - 20) / 300, 0.0f, 1.2f), hit.place);
             } else if (length(hit.place - world->physics.ship()) > 1500) continue;
             world->objects.burst(hit, withShip ? strength : strength * 0.35f);
         }
-        for (const Vec3d& place : world->reapers.takeHits()) {
+        for (const PlasmaFire::Strike& hit : world->fire.takeStrikes()) {
+            world->objects.burst({Thing::Ship, Thing::Enemy, hit.place, {}, 200}, 0.6f);
+            shake = std::max(shake, 0.35f + hit.damage * 2);
+            flash = std::max(flash, 0.12f + hit.damage);
+            damage(hit.damage, hit.place);
+        }
+        wreck.update(world->physics, world->objects, world->physics.ship(), dt);
+        for (const GroundForces::Dust& d : world->forces.takeDust()) world->objects.trail(d.place, d.velocity);
+        for (const Vec3d& place : world->fire.takeHits()) {
             const double away = length(place - world->physics.ship());
-            if (world->terrain.floorAt(place) < -1) { if (away < 6000) water.splash(place, {}, 0.6f); continue; }
+            if (!nearMoon(place) && world->terrain.floorAt(place) < -1) { if (away < 6000) water.splash(place, {}, 0.6f); continue; }
             world->objects.burst({Thing::Enemy, Thing::Ground, place, {}, 200}, 1);
             world->objects.burst({Thing::Enemy, Thing::Crate, place, {}, 200}, 1);
             if (away < 600) shake = std::max(shake, float(0.5 * (1 - away / 600)));
@@ -378,7 +481,8 @@ private:
         }
         // Low over the moon, the engines blow the dust away.
         untilDust -= dt;
-        if (const double above = heightOverMoon(here) < 5000 ? world->moon.above(here) : 1e9; above < 75 && untilDust <= 0) {
+        const bool landing = lander.state == Lander::State::Descending;
+        if (const double above = heightOverMoon(here) < 5000 ? world->moon.above(here) : landing ? world->ground.above(here) : 1e9; above < 75 && untilDust <= 0 && !lander.landed() && !destroyed) {
             untilDust = 0.018f;
             const Vec3d up = upFrom(here);
             world->objects.blow(here - up * above, flight.frame.z, float(1 - above / 80) * std::min(0.35f + shipSpeed / 400, 1.0f));
@@ -387,7 +491,13 @@ private:
             visited = city;
             hud.say("WELCOME TO " + city->name, {255, 226, 160, 255});
         }
-        if (world->objects.update(world->physics, world->physics.ship(), shipSpeed, dt)) hud.say(TextFormat("RESCUED!  %d SAFE ON BOARD", world->objects.rescued()), {70, 255, 170, 255});
+        world->objects.update(world->physics, here, shipSpeed, dt);
+        const Ramp ramp = lander.update(world->ground, here, flight, dt);
+        std::vector<Vec3d> dangers;
+        for (const Reaper& r : world->reapers.all()) if (r.breed == Breed::Interceptor && length(r.place - here) < 4000) dangers.push_back(r.place);
+        for (const GroundUnit& u : world->forces.all()) if (length(u.place - here) < 4000) dangers.push_back(u.place);
+        if (world->people.update(here, shipSpeed, ramp, dangers, dt) > 0) hud.say(TextFormat("RESCUED!  %d SAFE ON BOARD", world->people.rescued()), {70, 255, 170, 255});
+        for (const Vec3d& camp : world->people.takeNewCamps()) world->forces.guard(camp, false);
     }
 
     void draw(float dt) {
@@ -403,12 +513,12 @@ private:
         const ShipAxes axes{Vector3CrossProduct(nose, top), top, nose};
 
         // The camera works in metres relative to the ship.
-        Camera3D camera = chase.update(flight, {0, 0, 0}, shipSpeed, dt, [&](float x, float z) {
+        Camera3D camera = chase.update(flight, {0, 0, 0}, shipSpeed, !lander.flying(), dt, [&](float x, float z) {
             const Vec3d p = place + frame.x * x + frame.z * z;
             if (onMoon) return float(moon.heightAt(p) - length(place - MOON_PLACE));
             return altitude > 30000 ? -30000.0f : float(terrain.floorAt(p) - altitude);
         });
-        if (fromBridge) { // On the roof of the bridge, looking over the nose.
+        if (fromBridge && !destroyed) { // On the roof of the bridge, looking over the nose.
             camera.position = Vector3Add(Vector3Scale(nose, 8.0f), Vector3Scale(top, 6.2f));
             camera.target = Vector3Add(camera.position, nose);
             camera.up = top;
@@ -440,11 +550,16 @@ private:
             const Vector3 p = view.relative(r.place);
             if (r.breed == Breed::Interceptor && Vector3Length(p) < 3000) shadows.insert(shadows.begin(), {p.x, p.y, p.z, 13});
         }
+        const std::vector<Scientist>& people = world->people.people();
+        for (const GroundUnit& u : world->forces.all()) if (const Vector3 p = view.relative(u.place + u.frame.y * double(u.radius() * 0.35f)); Vector3Length(p) < 1200) shadows.insert(shadows.begin(), {p.x, p.y, p.z, u.radius() * 0.8f});
+        for (const Scientist& s : people) if (const Vector3 p = view.relative(s.place + s.frame.y * 0.9); Vector3Length(p) < 400) shadows.insert(shadows.begin(), {p.x, p.y, p.z, 0.7f});
+        std::vector<Vec3d> beacons;
+        for (const Scientist& s : people) if (length(s.place - place) < 60000) beacons.push_back(s.beacon());
         std::vector<Swimmer> swimmers;
         for (const Reaper& r : reapers) if (r.breed == Breed::Leviathan) swimmers.push_back(r.swimmer());
         water.follow(std::move(swimmers), eye, dt);
         ReaperModel::bendLight(reapers, view);
-        ship.castShadow(view, at, axes);
+        ship.castShadow(view, at, axes, lander.gear, !destroyed);
         satelliteModel.castShadow(satellites, view);
         // The searchlight comes on where the sun does not reach.
         view.lampAt = Vector3Add(at, Vector3Add(Vector3Scale(nose, 17), Vector3Scale(top, -2)));
@@ -461,8 +576,11 @@ private:
         cities.prepare(terrain, view);
         timer.mark("cities");
         air.begin(view);
-        ship.draw(view, air, at, axes, sunlight, thrust, false);
+        if (!destroyed) ship.draw(view, air, at, axes, sunlight, thrust, lander.gear, false);
+        wreck.draw(world->physics, ship, view, air, sunlight, between);
         for (const Reaper& r : reapers) reaperModel.draw(r, view, air);
+        forcesModel.draw(world->forces.all(), reaperModel, view, air);
+        scientistModel.draw(people, view, air);
         satelliteModel.draw(satellites, view, air);
         world->objects.draw(world->physics, view, air, planet.rockTexture(), between);
         timer.mark("drawing things");
@@ -478,14 +596,19 @@ private:
         timer.mark("drawing sky");
         cities.drawLights(view, air);
         moonRenderer.drawGlow(view, air);
-        world->objects.drawGlow(world->physics, view, air, between);
+        scientistModel.drawGlass(people, view, air);
+        world->objects.drawGlow(beacons, view, air);
         satelliteModel.drawGlow(satellites, view, air);
-        reaperModel.drawGlow(reapers, world->reapers.bolts(), view, air);
-        ship.draw(view, air, at, axes, sunlight, thrust, true);
+        GroundForcesModel::drawGlow(world->forces.all(), reaperModel, view, air);
+        reaperModel.drawGlow(reapers, world->fire.bolts(), view, air);
+        if (!destroyed) {
+            ship.draw(view, air, at, axes, sunlight, thrust, lander.gear, true);
+            shieldModel.draw(shield, view, air, at, axes);
+        }
         rain.draw(world->weather, view, air, frame.toPlanet(Vector3Scale(nose, shipSpeed)), dt);
         water.draw(view, air, dt);
         air.finish(view, flash, water.wet());
-        hud.draw({view, flight, world->objects, world->weather, reapers, satellites, terrain.cities(), moon, terrain.map(), place, shipSpeed, float(FlightController::cruise(place)), nearMoon(place) ? float(moon.above(place)) : float(altitude - terrain.floorAt(place)), showHelp, boosted}, dt);
+        hud.draw({view, flight, world->people, world->forces.all(), shield, lander, world->weather, reapers, satellites, terrain.cities(), moon, terrain.map(), place, shipSpeed, float(FlightController::cruise(place)), nearMoon(place) ? float(moon.above(place)) : float(altitude - terrain.floorAt(place)), showHelp, boosted, destroyed}, dt);
         if (covered) drawLoading();
         rlDrawRenderBatchActive();
         timer.endGpu();

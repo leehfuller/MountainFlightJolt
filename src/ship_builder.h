@@ -5,17 +5,49 @@
 
 class ShipBuilder : IndustrialBuilder {
 public:
+    // Parts of the hull that stay together when it breaks. The corners of one follow each other.
+    struct Piece { int first = 0, count = 0; Vector3 middle{}, half{}; };
+
     void build() {
-        nose();
-        bridge();
+        spine(); cut(-7); // The first one is the largest, and the camera follows it.
+        nose(); cut(11);
+        bridge(); cut(-99);
         for (float side : {-1.0f, 1.0f}) {
-            flank(side);
-            truss(side);
-            engine(side);
+            flank(side); cut(-99);
+            truss(side); cut(-4.5f);
+            engine(side); cut(-14);
         }
-        spine();
-        railings();
+        railings(); cut(-99);
         shade(0.3f, 4.2f);
+        sortPieces();
+    }
+    const std::vector<Piece>& pieces() const { return broken; }
+    // Bent plates and bits of girder, one after the other.
+    void buildScrap(int kinds) {
+        for (int k = 0; k < kinds; ++k) {
+            if (k % 2 == 0) { orientedBox({0, 0, 0}, {1.3f, 0.2f, 0}, {0, 0.07f, 0}, {0.1f, 0, 0.8f + 0.2f * float(k)}, HULL); orientedBox({1.5f, 0.5f, 0.1f}, {0.45f, 0.4f, 0}, {-0.05f, 0.06f, 0}, {0, 0, 0.7f}, HULL); }
+            else { beam({-1.5f, 0, 0}, {1.5f, 0.2f, 0.2f}, 0.34f, GIRDER); rod({-0.8f, 0.2f, 0}, {0.9f, 0.7f, 0.5f}, 0.14f, PIPE); box({0.6f, 0, 0.1f}, {0.35f, 0.3f, 0.3f}, RUST); }
+            cut(-99);
+        }
+        sortPieces();
+    }
+    void buildStrut() { // A leg, one metre long. It is stretched to the length that it needs.
+        lathe({0, 0, 0}, {0, 1, 0}, {{0.26f, 0}, {0.26f, 0.5f}, {0.40f, 0.5f}, {0.40f, 1}}, 14, PIPE);
+        for (float s : {-1.0f, 1.0f}) rod({s * 0.55f, 0.25f, 0.3f}, {s * 0.42f, 1, 0.2f}, 0.09f, PAINT, 8);
+    }
+    void buildPad() {
+        lathe({0, 0, 0}, {0, 1, 0}, {{0, 0}, {1.35f, 0}, {1.45f, 0.12f}, {1.2f, 0.34f}, {0.5f, 0.55f}, {0.4f, 0.95f}, {0, 0.95f}}, 18, DARK);
+        for (int i = 0; i < 4; ++i) { const float a = PI / 4 + float(i) * PI / 2; beam({std::cos(a) * 0.4f, 0.75f, std::sin(a) * 0.4f}, {std::cos(a) * 1.25f, 0.25f, std::sin(a) * 1.25f}, 0.16f, PAINT); }
+    }
+    void buildRamp(float length) { // From its hinge at the front to the back.
+        box({0, 0, -length / 2}, {1.5f, 0.09f, length / 2}, HULL);
+        for (float s : {-1.0f, 1.0f}) {
+            box({s * 1.55f, 0.08f, -length / 2}, {0.10f, 0.16f, length / 2}, PAINT);
+            for (float z : {-0.8f, -length * 0.5f, -length + 0.6f}) rod({s * 1.55f, 0.1f, z}, {s * 1.55f, 1.05f, z}, 0.04f, PAINT, 6);
+            rod({s * 1.55f, 1.05f, -0.8f}, {s * 1.55f, 1.05f, -length + 0.6f}, 0.045f, PAINT, 6);
+            for (float z = -1; z > -length; z -= 2.2f) box({s * 1.35f, 0.13f, z}, {0.05f, 0.03f, 0.18f}, LAMP);
+        }
+        for (float z = -0.4f; z > -length; z -= 0.55f) box({0, 0.12f, z}, {1.35f, 0.035f, 0.05f}, DARK); // Something to step on.
     }
     void buildFlames() { // The shader stretches these backwards. The first picture coordinate runs along the flame.
         for (float side : {-1.0f, 1.0f}) for (int layer = 0; layer < 2; ++layer) {
@@ -34,6 +66,34 @@ public:
 
 private:
     static constexpr float ENGINE_X = 5.3f;
+    std::vector<Piece> broken;
+    std::vector<int> owner;    // The piece of every triangle,
+    int made = 0;              // and how many there are.
+    void cut(float z) { // Everything since the last cut is a piece of its own, or two: in front of and behind z.
+        const size_t from = owner.size(), to = vertices.size() / 3;
+        bool ahead = false, behind = false;
+        for (size_t t = from; t < to; ++t) {
+            const bool front = (vertices[t * 3].p.z + vertices[t * 3 + 1].p.z + vertices[t * 3 + 2].p.z) / 3 > z;
+            (front ? ahead : behind) = true;
+            owner.push_back(made + (front ? 0 : 1));
+        }
+        made += ahead && behind ? 2 : 1;
+    }
+    void sortPieces() {
+        std::vector<Vertex> sorted;
+        sorted.reserve(vertices.size());
+        for (int k = 0; k < made; ++k) {
+            Piece piece;
+            piece.first = int(sorted.size());
+            Vector3 low{1e9f, 1e9f, 1e9f}, high{-1e9f, -1e9f, -1e9f};
+            for (size_t t = 0; t < owner.size(); ++t) if (owner[t] == k) for (size_t i = t * 3; i < t * 3 + 3; ++i) { sorted.push_back(vertices[i]); low = Vector3Min(low, vertices[i].p); high = Vector3Max(high, vertices[i].p); }
+            piece.count = int(sorted.size()) - piece.first;
+            piece.middle = (low + high) * 0.5f;
+            piece.half = (high - low) * 0.5f;
+            if (piece.count) broken.push_back(piece);
+        }
+        vertices = std::move(sorted);
+    }
     // ------------------------------------------------------------------------------------------ Parts of the ship
     // A hull section: half width and height of the deck edge, shoulder, chine and keel.
     static Ring section(float z, Vector2 deck, Vector2 shoulder, Vector2 chine, Vector2 keel) {

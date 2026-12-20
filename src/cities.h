@@ -12,7 +12,11 @@
 enum class PartShape { Box, Cylinder, Gable, Dome, Twisted };
 constexpr int PART_SHAPES = 5;
 // What a part is made of. CityRenderer's shader knows them by number.
-enum class PartLook { BlueGlass, DarkGlass, Concrete, Brick, Stone, Plaster, Metal, Tiles, Dark, Green, Neon, Lamp, House, Deck, Gold };
+// From Skin on, it is a layer of the pictures of the cities.
+enum class PartLook { BlueGlass, DarkGlass, Concrete, Brick, Stone, Plaster, Metal, Tiles, Dark, Green, Neon, Lamp, House, Deck, Gold, Truss, Skin };
+// The first layer of each kind of picture, see city_skins.h. Each has four variations.
+enum CitySkin { SKIN_PARK = 0, SKIN_SQUARE = 4, SKIN_TOWERS = 8, SKIN_FLATS = 12, SKIN_HOUSES = 16, SKIN_INDUSTRY = 20, SKIN_ROOFS = 24, SKIN_SHOPS = 28,
+                SKIN_ROADS = 32, SKIN_PAVEMENTS = 36, SKIN_CARPARKS = 40, SKIN_SITES = 44, SKIN_COUNT = 48 };
 
 // In metres along the axes of the city. Goes to the graphics card as it is.
 struct CityPart {

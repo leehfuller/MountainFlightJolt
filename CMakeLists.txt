@@ -46,7 +46,7 @@ if(MSVC)
   set(CMAKE_C_FLAGS_DEBUG "${APP_DEBUG_FLAGS}")
   set(CMAKE_CXX_FLAGS_DEBUG "${APP_DEBUG_FLAGS}")
   # The same for the parts of the game that work through whole tiles of ground or build models.
-  set_source_files_properties(src/terrain_system.cpp src/planet_renderer.cpp src/physics_world.cpp src/ship.cpp src/reaper.cpp src/satellites.cpp src/moon.cpp src/moon_renderer.cpp src/world_objects.cpp
+  set_source_files_properties(src/terrain_system.cpp src/planet_renderer.cpp src/physics_world.cpp src/ship.cpp src/reaper.cpp src/ground_forces.cpp src/scientists.cpp src/satellites.cpp src/moon.cpp src/moon_renderer.cpp src/world_objects.cpp
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:/O2>")
 endif()
 
@@ -58,6 +58,11 @@ add_executable(MountainFlight
   src/city_renderer.cpp src/city_renderer.h
   src/atmosphere_renderer.cpp src/atmosphere_renderer.h src/sky_shaders.h
   src/weather.cpp src/weather.h
+  src/ground.h src/plasma.h src/landing.h
+  src/scientists.cpp src/scientists.h src/scientist_builder.h
+  src/ground_forces.cpp src/ground_forces.h src/ground_builder.h
+  src/shield.cpp src/shield.h
+  src/wreckage.cpp src/wreckage.h
   src/water_effects.cpp src/water_effects.h
   src/sea_life.cpp src/sea_life.h
   src/physics_world.cpp src/physics_world.h

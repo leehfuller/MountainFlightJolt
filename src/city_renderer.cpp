@@ -1,4 +1,5 @@
 #include "city_renderer.h"
+#include "city_skins.h"
 #include "sky_shaders.h"
 
 #include <cstddef>
@@ -43,6 +44,7 @@ void main() {
     part = vec3(corner.x * size.x, corner.y * (size.z + stretch()) - stretch(), corner.z * size.y); side = outward;
     what = vec4(style.w, size.w, size.z, foot.z); halfSize = vec3(size.xy, style.z);
     gl_Position = project(worldPos);
+    if (outward.y > 0.7 && style.x > 0.999 && style.x < 0.9999) gl_Position = vec4(0.0, 0.0, 2.0, 1.0); // There is a gable on it, see Cities::build.
 }
 )";
 const char* const SHADOW_VERTEX_SHADER = "#version 330\n" PART_GLSL R"(
@@ -56,8 +58,15 @@ in vec3 worldPos, normal, part, side;
 flat in vec4 what;
 flat in vec3 halfSize;
 uniform sampler2D rockMap;
+uniform sampler2DArray citySkins; // The layers are those of CitySkin in cities.h.
 uniform float sunlight;
 out vec4 finalColor;
+// How many metres a picture of a wall shows, and how many windows and floors.
+vec4 skinSize(int layer) {
+    const vec4 SIZES[12] = vec4[12](vec4(25.6, 27.3, 7.0, 7.0), vec4(22.6, 19.5, 7.0, 5.0), vec4(25.6, 23.4, 7.0, 6.0), vec4(25.6, 27.3, 7.0, 7.0), vec4(11.5, 12.4, 4.0, 4.0), vec4(14.3, 12.4, 5.0, 4.0), vec4(11.6, 12.4, 4.0, 4.0), vec4(8.6, 12.4, 3.0, 4.0),
+        vec4(7.8, 6.9, 2.0, 2.0), vec4(11.7, 6.9, 3.0, 2.0), vec4(7.8, 6.9, 2.0, 2.0), vec4(11.7, 6.9, 3.0, 2.0));
+    return layer < 20 ? SIZES[layer - 8] : layer < 24 ? vec4(15.0, 12.0, 3.0, 1.0) : layer < 32 ? vec4(18.0, 4.6, 3.0, 1.0) : layer == 46 ? vec4(10.0, 8.0, 4.0, 4.0) : vec4(9.6, 2.4, 4.0, 1.0);
+}
 float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
 vec3 pick(float luck, vec3 a, vec3 b, vec3 c, vec3 d) { float k = fract(luck * 7.3) * 4.0; return k < 1.0 ? a : k < 2.0 ? b : k < 3.0 ? c : d; }
 // The share of a pixel inside a band around the middle of each cell.
@@ -87,10 +96,37 @@ void main() {
     else if (look == 13) { wall = vec3(0.30, 0.30, 0.31); if (roof) wall = vec3(0.060, 0.061, 0.065); }
     else if (look == 14) { wall = vec3(0.60, 0.40, 0.10); mirror = 0.5; }
 
-    float window = 0.0, shop = 0.0, frame = 1.0; vec2 cell = vec2(0.0); vec3 lit = vec3(0.0);
-    if (roof && look != 6 && look != 7 && look != 9 && look != 13 && look != 14) { // Gravel behind a low wall.
+    float window = 0.0, shop = 0.0; vec2 cell = vec2(0.0); vec3 lit = vec3(0.0); int layer = look - 16;
+    if (look == 7) { // Slates or clay, as the houses below have it. The ends are walls.
+        int style = int(luck * 4.0);
+        if (abs(side.z) > 0.7) wall = style == 3 ? vec3(0.52, 0.47, 0.35) : textureLod(citySkins, vec3(0.5, 0.5, float(16 + style)), 6.0).rgb * (0.85 + 0.25 * band(v / 0.30, 0.75) * (1.0 - smoothstep(0.1, 0.3, fwidth(v))));
+        else { wall = texture(citySkins, vec3(vec2(part.z, length(vec2(halfSize.x - abs(part.x), part.y))) / 4.0, style == 3 && fract(luck * 4.0) < 0.6 ? 25.0 : 24.0)).rgb; if (style == 1) wall *= vec3(1.9, 1.55, 1.05); wall *= 0.8 + 0.4 * fract(luck * 29.0); }
+    } else if (look == 15) { // The lattice of a crane: what is not steel is air.
+        float thick = min(2.0 * (abs(side.x) > abs(side.z) ? halfSize.y : halfSize.x), what.z); vec2 t = vec2(abs(side.x) > abs(side.z) ? part.z + halfSize.y : part.x + halfSize.x, v); if (roof) t = part.xz + halfSize.xy; if (roof) thick = 2.0 * min(halfSize.x, halfSize.y);
+        vec2 g = t / max(thick, 0.3), f = abs(fract(g) - 0.5); float w = max(fwidth(g.x), fwidth(g.y)), bar = min(min(0.5 - f.x, 0.5 - f.y), min(abs(fract(g.x + g.y) - 0.5), abs(fract(g.x - g.y) - 0.5)) * 0.7 );
+        if (w < 0.35 && bar > 0.09 + 0.5 * w) discard; wall = vec3(0.62, 0.40, 0.03) * (0.8 + 0.4 * dirt.b);
+    } else if (layer >= 0 && abs(side.y) < 0.7) {
+        if (layer >= 40 && layer < 44) wall = vec3(0.36, 0.355, 0.34);
+        else if (layer >= 16 && layer < 20 && abs(side.x) > 0.7) wall = textureLod(citySkins, vec3(0.5, 0.5, float(layer)), 6.0).rgb * (0.85 + 0.25 * band(v / 0.30, 0.75) * (1.0 - smoothstep(0.1, 0.3, fwidth(v)))); // The end of a row.
+        else { // Whole windows on every wall.
+            vec4 size = skinSize(layer); float half_ = round_ ? 3.14159 * halfSize.x : abs(side.x) > abs(side.z) ? halfSize.y : halfSize.x;
+            vec2 g = vec2((u / half_ * 0.5 + 0.5) * max(floor(2.0 * half_ * size.z / size.x + 0.5), 1.0), max(v, 0.03) / what.z * max(floor(what.z * size.w / size.y + 0.5), 1.0)), dx = dFdx(g), dy = dFdy(g);
+            if (round_) { if (abs(dx.x) > 3.0) dx.x = 0.0; if (abs(dy.x) > 3.0) dy.x = 0.0; }
+            if (layer < 16) g += floor(vec2(luck * 70.0, fract(luck * 17.0) * 7.0)); else if (layer >= 20 && layer < 32) g.x += floor(luck * 30.0);
+            vec4 picture = textureGrad(citySkins, vec3(g / size.zw, float(layer)), dx / size.zw, dy / size.zw); wall = glass = picture.rgb; window = clamp((1.0 - picture.a) / 0.8, 0.0, 1.0); cell = floor(g);
+            shop = layer >= 28 && layer < 32 ? 1.0 : 0.0; mirror = layer == 8 || layer == 10 ? 1.0 : layer < 12 ? 0.7 : 0.45; if (layer >= 44) mirror = 0.0;
+            float sharp = 1.0 - smoothstep(0.30, 0.75, max(length(dx), length(dy))), r = hash(cell + floor(luck * 900.0) + floor(side.xz * 2.0 + 0.5) * (round_ ? 0.0 : 17.0));
+            float chance = shop > 0.5 ? 0.85 : layer < 12 ? 0.10 + 0.25 * fract(luck * 5.0) : layer < 16 ? 0.34 : layer < 20 ? 0.45 : layer < 24 ? 0.40 : 0.04; if (layer < 12 && hash(vec2(cell.y, luck * 300.0)) > 0.9) chance = 0.92;
+            float bright = dot(picture.rgb, vec3(0.3, 0.6, 0.1)), on = mix(chance, step(r, chance), sharp); if (layer == 11) on = max(on, smoothstep(0.10, 0.25, picture.r));
+            vec3 warm = mix(vec3(1.0, 0.66, 0.32), vec3(0.86, 0.93, 1.0), step(0.62, mix(0.4, hash(cell + 9.0 + luck), sharp) * (layer < 12 ? 1.5 : 0.8)));
+            lit = warm * window * on * (0.25 + 0.55 * min(bright / max(dot(textureLod(citySkins, vec3(g / size.zw, float(layer)), 5.0).rgb, vec3(0.3, 0.6, 0.1)), 0.01), 2.5)) * (0.75 + 0.5 * mix(0.5, fract(r * 91.0), sharp)) * (1.0 + 0.6 * shop);
+        }
+        wall /= 1.22;
+    } else if (layer >= 40 && layer < 44 && roof) { vec2 size = 2.0 * halfSize.xy, n_ = max(floor(size / vec2(30.0, 32.0) + 0.5), 1.0); wall = texture(citySkins, vec3((part.xz / size + 0.5) * n_, float(layer))).rgb / 1.22; }
+    else if (roof && look != 6 && look != 7 && look != 9 && look != 13 && look != 14) { // Gravel behind a low wall.
         vec2 edge = halfSize.xy * (round_ ? vec2(1.0) : vec2(1.0)) - abs(part.xz); float rim = round_ ? halfSize.x - length(part.xz) : min(edge.x, edge.y);
-        wall = mix(pick(fract(luck * 3.0), vec3(0.25, 0.245, 0.235), vec3(0.17, 0.17, 0.18), vec3(0.36, 0.34, 0.31), vec3(0.20, 0.18, 0.16)) * (0.7 + 0.6 * fine.b), wall * 0.85, smoothstep(0.9, 0.6, rim)); mirror = 0.0;
+        if (layer >= 0) wall = textureLod(citySkins, vec3(0.5, 0.5, float(layer)), 7.0).rgb;
+        wall = mix(texture(citySkins, vec3(part.xz / 8.0 + luck, (layer >= 20 && layer < 24) || fract(luck * 3.0) < 0.25 ? 27.0 : 26.0)).rgb * (0.65 + 0.6 * fract(luck * 23.0)), wall * 0.85, smoothstep(0.9, 0.6, rim)); mirror = 0.0;
     } else if (grid.z > 0.0 && abs(side.y) < 0.7) {
         bool ground = what.w < 0.1 && v < 4.4 && what.z > 9.0;
         vec2 g = ground ? vec2(u / 5.2, v / 4.4) : vec2(u / grid.x, (what.w < 0.1 && what.z > 9.0 ? v - 4.4 : v) / grid.y); vec2 share = ground ? vec2(0.82, 0.66) : grid.zw;
@@ -104,7 +140,7 @@ void main() {
         // Blinds behind some of the glass.
         glass = mix(glass, vec3(0.30, 0.28, 0.24), sharp * step(0.72, fract(r * 37.0)) * (mirror > 0.8 ? 0.25 : 0.6));
     }
-    wall *= (0.72 + 0.45 * dirt.b) * (0.80 + 0.35 * fine.b);
+    wall *= layer >= 0 ? 0.80 + 0.45 * dirt.b : (0.72 + 0.45 * dirt.b) * (0.80 + 0.35 * fine.b);
     vec3 color = mix(wall * 1.22, glass, window);
 
     float shadow = sunlight > 0.0 ? min(sunlight, 1.0) * shadowOfCity(worldPos + n * 1.2) * cloudShade(normalize(camPlanet + toPlanet * worldPos), max(high, 0.0), mu) : 0.0;
@@ -116,7 +152,7 @@ void main() {
         vec3 r = reflect(view, normalize(n + tilt)); float rise = dot(r, up), facing = 1.0 - abs(dot(view, n)), fresnel = 0.10 + 0.90 * pow(facing, 4.0);
         vec3 sky = skyTint * mix(vec3(1.97, 1.70, 1.32), vec3(0.44, 0.75, 0.92), clamp(rise * 1.6, 0.0, 1.0)) * 1.05, below = (skyTint * 0.35 + sunTint * 0.07 * sunlight) * vec3(0.55, 0.55, 0.50);
         vec3 seen = mix(below, sky, smoothstep(-0.06, 0.05 + 0.25 * exp(-high / 60.0), rise)) + sunTint * shadow * (9.0 * pow(max(dot(r, sunDir), 0.0), 900.0) + 0.5 * pow(max(dot(r, sunDir), 0.0), 40.0));
-        light = mix(light, seen * (look == 14 ? vec3(1.0, 0.72, 0.28) : vec3(1.0)), (look == 14 ? 0.55 : window) * mirror * (look <= 1 || look == 10 ? max(fresnel, 0.42) : fresnel));
+        light = mix(light, seen * (look == 14 ? vec3(1.0, 0.72, 0.28) : vec3(1.0)), (look == 14 ? 0.55 : window) * mirror * (look <= 1 || look == 10 ? max(fresnel, 0.42) : layer == 8 || layer == 10 ? max(fresnel, 0.26) : fresnel));
     }
     light += lit * 1.25 * night;
     light += color * vec3(1.0, 0.62, 0.30) * 0.75 * exp(-max(high, 0.0) / 14.0) * night; // From the lamps in the streets.
@@ -146,7 +182,7 @@ void main() {
     vec3 p = part * size, n = outward; p.y += 0.25; p.xz *= way; n.xz *= way;
     if (road.w < 0.5) { p.xz = vec2(p.z, -p.x); n.xz = vec2(n.z, -n.x); }
     vec2 q = road.w > 0.5 ? vec2(road.x + drive.z, at) : vec2(at, road.x + drive.z);
-    if (flying > 0.5 && fract(luck * 13.0) < 0.6) p.y += 60.0 + 220.0 * fract(luck * 29.0); // Cars of the future have other roads.
+    if (flying > 0.5 && abs(drive.x) > 0.1 && fract(luck * 13.0) < 0.6) p.y += 60.0 + 220.0 * fract(luck * 29.0); // Cars of the future have other roads.
     worldPos = cityAt + cityAxes * vec3(q.x + p.x, p.y + 0.1 - dot(q, q) / (2.0 * cityRound), q.y + p.z); normal = cityAxes * n;
     gl_Position = project(worldPos);
 }
@@ -159,7 +195,7 @@ out vec4 finalColor;
 void main() {
     vec3 n = normalize(normal), up = upAt(worldPos); float mu = dot(up, sunDir), k = fract(luck * 17.0);
     lightAt(radiusAt(worldPos), mu); underClouds(worldPos);
-    vec3 color = k < 0.25 ? vec3(0.55) : k < 0.45 ? vec3(0.03) : k < 0.60 ? vec3(0.22, 0.23, 0.25) : k < 0.72 ? vec3(0.40, 0.03, 0.02) : k < 0.84 ? vec3(0.03, 0.09, 0.28) : k < 0.92 ? vec3(0.62, 0.42, 0.03) : vec3(0.05, 0.16, 0.08);
+    vec3 color = k < 0.25 ? vec3(0.50) : k < 0.48 ? vec3(0.03) : k < 0.72 ? vec3(0.20, 0.21, 0.23) : k < 0.81 ? vec3(0.26, 0.03, 0.02) : k < 0.92 ? vec3(0.03, 0.08, 0.20) : k < 0.94 ? vec3(0.50, 0.36, 0.05) : vec3(0.05, 0.16, 0.08);
     if (part.y > 0.58 && part.y < 0.92 && abs(dot(n, up)) < 0.7) color = vec3(0.02, 0.025, 0.03);
     if (part.y < 0.12) color = vec3(0.02);
     vec3 light = color * lightOn(vec3(n.x, dot(n, up), n.z), sunDir, max(dot(n, sunDir), 0.0) * sunlight * shadowOfCity(worldPos + n), 0.8);
@@ -271,6 +307,7 @@ CityRenderer::CityRenderer()
     car.box({-0.86f, 0.56f, -0.72f}, {0.86f, 1, 0.42f}, 1, 1);
     make(carShape, car);
 
+    skins = makeCitySkins();
     glGenTextures(1, &shadowMap);
     glBindTexture(GL_TEXTURE_2D, shadowMap);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
@@ -294,6 +331,7 @@ CityRenderer::~CityRenderer() {
     glDeleteBuffers(1, &carShape.buffer);
     glDeleteFramebuffers(1, &shadowBuffer);
     glDeleteTextures(1, &shadowMap);
+    glDeleteTextures(1, &skins);
 }
 void CityRenderer::free() {
     for (const Loaded& l : loaded) {
@@ -377,6 +415,7 @@ void CityRenderer::prepare(const TerrainSystem& terrain, SceneView& view) {
     }
     std::sort(seen.begin(), seen.end(), [](const Loaded* a, const Loaded* b) { return a->away < b->away; });
     view.cityShadowMap = shadowMap;
+    view.citySkins = skins;
     if (seen.empty()) return;
     const City& c = *seen[0]->city;
     view.city = &c;
@@ -399,6 +438,7 @@ void CityRenderer::draw(const TerrainSystem& terrain, const SceneView& view, con
         shader->set("cityShadow", view.cityShadow);
     }
     walls.texture("rockMap", 0, rockTexture);
+    walls.texture("citySkins", SLOT_CITY_SKINS, skins, GL_TEXTURE_2D_ARRAY);
     glEnable(GL_CULL_FACE);
     for (const Loaded* l : seen) {
         const City& c = *l->city;

@@ -70,7 +70,7 @@ private:
 
 namespace Props {
 constexpr int ROCKS = 4, SPIRES = 3, RELICS = 2; // Shapes of each kind. Relics are wrecks, ruins and arches.
-constexpr float BARREL_WIDTH = 0.66f, POD_LENGTH = 0.8f, MAST_WIDTH = 0.035f;
+constexpr float BARREL_WIDTH = 0.66f, MAST_WIDTH = 0.035f;
 
 inline float bumps(Vector3 d, int variant, float scale) { // -1 to 1.
     float sum = 0, size = 0.5f;
@@ -242,18 +242,6 @@ inline Mesh barrel() {
     b.lathe({{0, -0.94f}, {w * 0.92f, -0.94f}, {w, -1}, {w, -0.9f}, {w * 0.94f, -0.88f}, {w * 0.94f, -0.36f}, {w, -0.33f}, {w, -0.27f}, {w * 0.94f, -0.24f}, {w * 0.94f, 0.24f},
              {w, 0.27f}, {w, 0.33f}, {w * 0.94f, 0.36f}, {w * 0.94f, 0.88f}, {w, 0.9f}, {w, 1}, {w * 0.92f, 0.94f}, {0, 0.94f}}, 20,
         [](int i) { return i == 9 ? Color{214, 190, 60, 0} : i < 3 || i > 13 ? Color{70, 70, 72, 0} : Color{168, 52, 30, 0}; });
-    return b.upload();
-}
-inline Mesh pod() { // An escape pod: white and orange, with glowing bands and a window.
-    SolidBuilder b;
-    std::vector<Vector2> profile;
-    for (int i = 0; i <= 8; ++i) { const float a = (float(i) / 8 - 1) * PI / 2; profile.push_back({std::cos(a), std::sin(a) - POD_LENGTH}); }
-    for (const float y : {-0.55f, -0.42f, 0.42f, 0.55f}) profile.push_back({1, y});
-    for (int i = 0; i <= 8; ++i) { const float a = float(i) / 8 * PI / 2; profile.push_back({std::cos(a), std::sin(a) + POD_LENGTH}); }
-    b.lathe(profile, 24, [](int i) { return i == 9 || i == 11 ? Color{90, 255, 190, 255} : i == 10 ? Color{226, 98, 24, 0} : i < 5 || i > 16 ? Color{96, 100, 104, 0} : Color{222, 222, 214, 0}; });
-    b.box({0, 0.05f, 0.96f}, {0.34f, 0.26f, 0.10f}, {40, 60, 70, 0});
-    b.box({0, 0.05f, 1.03f}, {0.26f, 0.18f, 0.06f}, {160, 235, 255, 255});
-    for (int i = 0; i < 4; ++i) { const float a = float(i) * PI / 2 + PI / 4; b.beam({std::cos(a) * 0.8f, -1.2f, std::sin(a) * 0.8f}, {std::cos(a) * 1.05f, -1.75f, std::sin(a) * 1.05f}, 0.07f, {80, 82, 86, 0}); }
     return b.upload();
 }
 inline Mesh mast() { // A lattice tower with red lamps.

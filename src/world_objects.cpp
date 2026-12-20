@@ -5,7 +5,7 @@
 namespace {
 constexpr double FILL_RANGE = 2000, KEEP_RANGE = 2900;
 constexpr double FILL_TIME = 0.0012; // Seconds per frame for putting things on new ground.
-constexpr size_t MOST_ITEMS = 420, MOST_PUFFS = 160;
+constexpr size_t MOST_ITEMS = 420, MOST_PUFFS = 160, MOST_WITH_FIRE = 520;
 constexpr float SIGHT = 3200; // Things further away than this are too small to draw, except tall ones.
 
 const char* const SOLID_VERTEX_SHADER = "#version 330\n" SCENE_GLSL R"(
@@ -63,7 +63,7 @@ void main() {
 }
 )";
 
-// A flat card that faces the viewer: dust, sparks, and the beam of light over a survivor.
+// A flat card that faces the viewer: dust, sparks, fire, and the beam of light over somebody who waits.
 const char* const GLOW_VERTEX_SHADER = "#version 330\n" SCENE_GLSL R"(
 in vec3 vertexPosition;
 uniform vec3 offset, sideways, upwards;
@@ -75,7 +75,7 @@ const char* const GLOW_FRAGMENT_SHADER = "#version 330\n" SCENE_GLSL FINISH_GLSL
 in vec3 worldPos;
 in vec2 at;
 uniform vec4 color;
-uniform int kind;     // 0 dust, 1 spark, 2 beam.
+uniform int kind;     // 0 dust, 1 spark, 2 beam, 3 fire, 4 the ring of an explosion.
 uniform vec3 offset;
 out vec4 finalColor;
 void main() {
@@ -85,9 +85,19 @@ void main() {
         return;
     }
     float d = dot(at, at); if (d > 1.0) discard;
+    if (kind == 4) { finalColor = finishGlow(color.rgb * (exp(-pow((sqrt(d) - 0.82) * 14.0, 2.0)) + 0.12 * d) * color.a * smoothstep(1.0, 0.9, d), worldPos); return; }
+    if (kind == 3) { // Hot in the middle and early on, then red, and torn by the wind. color.r is its seed.
+        vec2 p = at * 0.22 + vec2(color.r * 7.0, color.r * 3.0 - color.a * 0.25);
+        float n = texture(cloudNoise, vec3(p, color.r)).g * 0.65 + texture(cloudNoise, vec3(p * 2.7, color.r + color.a)).g * 0.35;
+        float heat = clamp((1.0 - sqrt(d)) * 1.5 + (n - 0.5) * 2.2 - (1.0 - color.a) * 0.9, 0.0, 1.0), fade = smoothstep(0.0, 0.35, color.a);
+        vec3 fire = mix(vec3(0.5, 0.03, 0.0), mix(vec3(3.4, 0.8, 0.06), vec3(7.0, 4.6, 2.2), smoothstep(0.55, 1.0, heat)), smoothstep(0.1, 0.6, heat));
+        float cover = heat * fade * 0.85; // It hides a little of what is behind it.
+        finalColor = finishGlow(fire * heat * fade, worldPos); finalColor.a = max(finalColor.a, cover * 0.7);
+        return;
+    }
     if (kind == 1) { finalColor = finishGlow(color.rgb * 3.0 * exp(-d * 4.0) * color.a, worldPos); return; }
     lightAt(radiusAt(offset), dot(upAt(offset), sunDir)); underClouds(offset);
-    float soft = (1.0 - d) * (1.0 - d) * (0.55 + 0.45 * texture(cloudNoise, vec3(at * 0.10, color.a + offset.x * 0.001)).g) * color.a;
+    float soft = (1.0 - d) * (1.0 - d) * (0.35 + 0.65 * texture(cloudNoise, vec3(at * 0.10, color.a + offset.x * 0.001)).g) * color.a;
     finalColor = vec4(finish(color.rgb * (sunTint * 0.5 + skyTint), worldPos).rgb * soft, soft);
 }
 )";
@@ -100,7 +110,7 @@ WorldObjects::WorldObjects(const TerrainSystem& t, uint32_t worldSeed)
     for (int i = 0; i < 4; ++i) rocks[i] = Props::rock(i);
     for (int i = 0; i < 3; ++i) spires[i] = Props::spire(i);
     for (int i = 0; i < Props::RELICS; ++i) { wrecks[i] = Props::wreck(i).upload(); ruins[i] = Props::ruin(i).upload(); arches[i] = Props::arch(i).upload(); }
-    crate = Props::crate(); barrel = Props::barrel(); pod = Props::pod(); mast = Props::mast();
+    crate = Props::crate(); barrel = Props::barrel(); mast = Props::mast();
     SolidBuilder b;
     b.quad({-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}, WHITE);
     card = b.upload();
@@ -110,7 +120,7 @@ WorldObjects::~WorldObjects() {
     for (const Mesh& m : rocks) UnloadMesh(m);
     for (const Mesh& m : spires) UnloadMesh(m);
     for (int i = 0; i < Props::RELICS; ++i) for (const Mesh& m : {wrecks[i], ruins[i], arches[i]}) UnloadMesh(m);
-    for (const Mesh& m : {crate, barrel, pod, mast, card}) UnloadMesh(m);
+    for (const Mesh& m : {crate, barrel, mast, card}) UnloadMesh(m);
 }
 
 void WorldObjects::addItem(PhysicsWorld& physics, Thing thing, uint64_t tile, Vec3d up, double above, float size, int variant, float turn) {
@@ -192,36 +202,7 @@ void WorldObjects::fill(PhysicsWorld& physics, const Tile& tile) {
     }
 }
 
-Survivor WorldObjects::newSurvivor(Vec3d near, double closest, double furthest) {
-    std::uniform_real_distribution<double> part(0, 1);
-    const LocalFrame f = LocalFrame::at(near, northAt(near));
-    Vec3d best = f.y;
-    for (int i = 0; i < 300; ++i) {
-        const double angle = part(random) * 2 * PI, far = closest + (furthest - closest) * part(random);
-        const Vec3d up = f.y * std::cos(far / PLANET_RADIUS) + (f.x * std::sin(angle) + f.z * std::cos(angle)) * std::sin(far / PLANET_RADIUS);
-        const double h = terrain.roughHeightAt(up), bend = std::fabs(terrain.roughHeightAt(up + f.x * 0.001) - h) + std::fabs(terrain.roughHeightAt(up + f.z * 0.001) - h);
-        best = up;
-        if (h > 6 && h < 900 && bend < 25 && !terrain.cities().near(up, 400) && dot(up, SUN_DIRECTION) > 0.1) break; // On dry, gentle ground by daylight.
-    }
-    return {best * (PLANET_RADIUS + terrain.heightAt(best) + 5)};
-}
-
-void WorldObjects::placeSurvivors(Vec3d start, Vec3d heading) {
-    waiting.clear();
-    saved = 0;
-    const Vec3d up = normalize(start);
-    waiting.push_back(newSurvivor(normalize(up + heading * (4500 / PLANET_RADIUS)), 0, 3800));
-    for (int i = 0; i < 2; ++i) waiting.push_back(newSurvivor(up, 8000, 20000));
-    for (int i = 0; i < 5; ++i) waiting.push_back(newSurvivor(up, 20000, 110000));
-}
-
-const Survivor* WorldObjects::nearestSurvivor(Vec3d ship) const {
-    const Survivor* best = nullptr;
-    for (const Survivor& s : waiting) if (!best || length(s.place - ship) < length(best->place - ship)) best = &s;
-    return best;
-}
-
-bool WorldObjects::update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, float dt) {
+void WorldObjects::update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, float dt) {
     // New things only where the ground is already solid, or they would fall through it.
     if (shipSpeed < 2500 && altitudeOf(ship) < HIGHEST_GROUND + FILL_RANGE) {
         std::vector<std::pair<double, const Tile*>> bare;
@@ -252,31 +233,11 @@ bool WorldObjects::update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, fl
     for (Puff& p : puffs) {
         p.age += dt;
         p.place = p.place + toDouble(p.velocity) * dt;
-        if (p.spark) p.velocity = Vector3Subtract(p.velocity, Vector3Scale(toFloat(upFrom(p.place)), 30 * dt));
-        else p.velocity = Vector3Scale(p.velocity, std::exp(-1.6f * dt));
+        if (p.kind == SPARK) p.velocity = Vector3Subtract(p.velocity, Vector3Scale(toFloat(upFrom(p.place)), 30 * dt));
+        else p.velocity = Vector3Add(Vector3Scale(p.velocity, std::exp(-1.6f * dt)), Vector3Scale(toFloat(upFrom(p.place)), p.rise * dt));
     }
     std::erase_if(puffs, [](const Puff& p) { return p.age >= p.life; });
 
-    bool rescue = false;
-    for (Survivor& s : waiting) {
-        const double away = length(s.place - ship);
-        if (!s.body && away < 1400 && physics.groundReady(s.place)) {
-            const Vec3d up = normalize(s.place);
-            s.place = up * (PLANET_RADIUS + terrain.heightAt(up) + 7);
-            s.body = physics.add(Thing::Pod, {s.place, QuaternionFromVector3ToVector3({0, 1, 0}, toFloat(up))}, 2.6f);
-        }
-        if (s.body && away > KEEP_RANGE) { physics.remove(s.body); s.body = 0; }
-        if (s.body) s.place = physics.pose(s.body, 1).place;
-        const bool close = s.body && away < PICKUP_RANGE && shipSpeed < PICKUP_SPEED;
-        s.lifted = std::clamp(s.lifted + (close ? dt / 1.6f : -dt), 0.0f, 1.0f);
-        if (s.lifted >= 1) {
-            physics.remove(s.body);
-            s = newSurvivor(ship, 6000, 30000);
-            ++saved;
-            rescue = true;
-        }
-    }
-    return rescue;
 }
 
 void WorldObjects::burst(const Impact& hit, float strength) {
@@ -290,21 +251,52 @@ void WorldObjects::burst(const Impact& hit, float strength) {
         const float push = spark ? 45.0f : 14.0f;
         const Vector3 v = Vector3Scale(Vector3Add(any, Vector3Scale(up, spark ? 0.9f : 0.6f)), push * (0.4f + strength));
         puffs.push_back({hit.place + toDouble(Vector3Scale(any, 4)), v, 0, spark ? 0.5f + 0.4f * std::fabs(any.x) : 1.2f + 1.2f * std::fabs(any.y), spark ? 0.35f : 5 + 9 * strength,
-                         spark ? paint(1, 0.62f, 0.22f) : deep ? paint(0.42f, 0.40f, 0.34f) : moon ? paint(0.30f, 0.29f, 0.27f) : paint(0.45f, 0.38f, 0.30f), spark});
+                         spark ? paint(1, 0.62f, 0.22f) : deep ? paint(0.42f, 0.40f, 0.34f) : moon ? paint(0.30f, 0.29f, 0.27f) : paint(0.45f, 0.38f, 0.30f), spark ? SPARK : DUST});
     }
+}
+
+void WorldObjects::trail(Vec3d place, Vector3 velocity) {
+    if (puffs.size() >= MOST_PUFFS) return;
+    const bool moon = nearMoon(place);
+    puffs.push_back({place, velocity, 0, 1.8f, 4, moon ? paint(0.30f, 0.29f, 0.27f) : paint(0.42f, 0.36f, 0.27f), DUST});
+}
+
+void WorldObjects::explode(Vec3d place, Vector3 velocity, float size) {
+    std::uniform_real_distribution<float> part(-1, 1);
+    const Vector3 up = toFloat(upFrom(place));
+    const bool air = !nearMoon(place) && altitudeOf(place) < 30000;
+    const auto any = [&] { return Vector3{part(random), part(random), part(random)}; };
+    const auto add = [&](float far, float push, float life, float big, Color color, PuffKind kind, float rise) {
+        const Vector3 a = any();
+        if (puffs.size() < MOST_WITH_FIRE) puffs.push_back({place + toDouble(Vector3Scale(a, far * size)), Vector3Add(Vector3Scale(velocity, 0.7f), Vector3Scale(Vector3Add(a, Vector3Scale(up, 0.25f)), push)), 0, life * (0.7f + 0.5f * std::fabs(a.y)), big * size, color, kind, rise});
+    };
+    const auto seedling = [&] { return paint(std::fabs(part(random)), 0, 0); };
+    if (air) for (int i = 0; i < 26; ++i) add(9, 26, 5.5f, 15, paint(0.028f, 0.026f, 0.025f), DUST, 7);
+    for (int i = 0; i < 22; ++i) add(5, 34, 1.5f, 13, seedling(), FIRE, 6);
+    for (int i = 0; i < 12; ++i) add(12, 70, 0.9f, 8, seedling(), FIRE, 0);
+    for (int i = 0; i < 70; ++i) add(4, 120, 1.5f, 0.55f, paint(1, 0.60f, 0.20f), SPARK, 0);
+    puffs.push_back({place, velocity, 0, 0.9f, 85 * size, paint(1, 0.55f, 0.25f), RING});
+    puffs.push_back({place, velocity, 0, 0.35f, 60 * size, paint(1, 0.85f, 0.6f), SPARK});
+}
+
+void WorldObjects::burn(Vec3d place, Vector3 velocity, float strength, bool smoke) {
+    std::uniform_real_distribution<float> part(0, 1);
+    const Vector3 slow = Vector3Scale(velocity, 0.15f), off{part(random) - 0.5f, part(random) - 0.5f, part(random) - 0.5f};
+    const Vec3d at = place + toDouble(off) * (3.0 * strength);
+    if (puffs.size() < MOST_WITH_FIRE) puffs.push_back({at, slow, 0, (smoke ? 0.4f : 0.25f) + 0.4f * part(random), 0.9f + 2.4f * strength, paint(part(random), 0, 0), FIRE, 9});
+    if (smoke && part(random) < 0.6f && puffs.size() < MOST_WITH_FIRE) puffs.push_back({at, Vector3Add(slow, Vector3Scale(off, 3)), 0, 3.5f + 2.5f * part(random), 2.5f + 6 * strength, paint(0.030f, 0.028f, 0.026f), DUST, 8});
 }
 
 void WorldObjects::blow(Vec3d ground, Vec3d along, float strength) {
     std::uniform_real_distribution<float> part(-1, 1);
     const Vec3d up = upFrom(ground), side = cross(up, along);
+    const Color color = nearMoon(ground) ? paint(0.30f, 0.29f, 0.27f) : paint(0.40f, 0.35f, 0.26f);
     if (puffs.size() >= MOST_PUFFS * 2 / 3) return;
     const float turn = part(random) * PI;
     const Vec3d out = along * double(std::cos(turn)) + side * double(std::sin(turn));
     puffs.push_back({ground + out * (4 + 6.0 * std::fabs(part(random))) + up, toFloat(out * (10 + 26.0 * strength) + along * (14.0 * strength) + up * (3 + 4.0 * std::fabs(part(random)))), 0, 0.9f + 0.8f * std::fabs(part(random)), 4 + 8 * strength,
-                     paint(0.30f, 0.29f, 0.27f), false});
+                     color, DUST});
 }
-
-Vec3d WorldObjects::podPlace(const PhysicsWorld& physics, const Survivor& s, double between) const { return s.body ? physics.pose(s.body, between).place : s.place; }
 
 void WorldObjects::draw(const PhysicsWorld& physics, const SceneView& view, const AtmosphereRenderer& air, unsigned rockTexture, double between) {
     air.apply(solid, view);
@@ -331,37 +323,33 @@ void WorldObjects::draw(const PhysicsWorld& physics, const SceneView& view, cons
                          : item.thing == Thing::Wreck ? wrecks[item.variant] : item.thing == Thing::Ruin ? ruins[item.variant] : item.thing == Thing::Arch ? arches[item.variant] : mast;
         show(mesh, physics.pose(item.body, between), item.size, item.sunlight, std::min(item.age / 0.8f, 1.0f));
     }
-    solid.set("blink", 0.6f + 0.4f * std::sin(view.time * 5));
-    for (const Survivor& s : waiting) if (s.body) {
-        Pose pose = physics.pose(s.body, between);
-        show(pod, pose, 2.6f * (1 - 0.6f * s.lifted), terrain.sunlightAt(pose.place + normalize(pose.place) * 4), 1);
-    }
     glEnable(GL_CULL_FACE);
 }
 
-void WorldObjects::drawGlow(const PhysicsWorld& physics, const SceneView& view, const AtmosphereRenderer& air, double between) {
+void WorldObjects::drawGlow(const std::vector<Vec3d>& beacons, const SceneView& view, const AtmosphereRenderer& air) {
     air.apply(glow, view);
-    for (const Survivor& s : waiting) { // A beam of light that can be seen from far away.
-        const Vec3d place = podPlace(physics, s, between), up = normalize(place);
+    for (const Vec3d& place : beacons) { // A beam of light that can be seen from far away.
+        const Vec3d up = upFrom(place);
         const Vector3 at = view.relative(place);
         const float away = Vector3Length(at), tall = 700.0f;
         if (away > 45000) continue;
         const Vector3 rise = view.frame.toLocal(up), side = Vector3Normalize(Vector3CrossProduct(rise, at));
         glow.set("kind", 2);
-        const Vector4 color{0.25f, 1.0f, 0.65f, std::clamp(away / 150, 0.15f, 1.0f) * std::clamp(2 - away / 22000, 0.0f, 1.0f)};
+        const Vector4 color{0.15f, 0.95f, 1.0f, std::clamp(away / 150, 0.15f, 1.0f) * std::clamp(2 - away / 22000, 0.0f, 1.0f)};
         glow.set("color", &color, 1);
         glow.set("offset", at);
-        glow.set("sideways", Vector3Scale(side, std::max(5.0f, away * 0.0035f)));
+        glow.set("sideways", Vector3Scale(side, std::max(1.6f, away * 0.0035f)));
         glow.set("upwards", Vector3Scale(rise, tall));
         drawVertices(card);
     }
     const Vector3 right = view.right, up = view.up;
-    for (const Puff& p : puffs) {
-        const float part = p.age / p.life, size = p.spark ? p.size : p.size * (0.4f + 1.4f * std::sqrt(part));
+    for (const bool fire : {false, true}) for (const Puff& p : puffs) { // Smoke does not hide the fire that it comes from.
+        if ((p.kind == FIRE || p.kind == SPARK) != fire) continue;
+        const float part = p.age / p.life, size = p.kind == SPARK ? p.size : p.kind == RING ? p.size * (0.05f + std::sqrt(part)) : p.size * (0.4f + 1.4f * std::sqrt(part));
         const Vector3 at = view.relative(p.place);
         if (!view.sees(at, size)) continue;
-        glow.set("kind", p.spark ? 1 : 0);
-        const Vector4 color{float(p.color.r) / 255, float(p.color.g) / 255, float(p.color.b) / 255, (1 - part) * (p.spark ? 1.0f : 0.8f)};
+        glow.set("kind", int(p.kind));
+        const Vector4 color{float(p.color.r) / 255, float(p.color.g) / 255, float(p.color.b) / 255, (1 - part) * (p.kind == DUST ? 0.8f : 1.0f)};
         glow.set("color", &color, 1);
         glow.set("offset", at);
         glow.set("sideways", Vector3Scale(right, size));
@@ -381,7 +369,6 @@ std::vector<Vector4> WorldObjects::shadows(const PhysicsWorld& physics, const Sc
             for (int i = 0; i < 3; ++i) add(view.relative(pose.place + up * (item.size * (-0.55 + 0.5 * i))), item.size * (0.25f - 0.06f * float(i)));
         } else add(view.relative(pose.place), item.size * 0.9f);
     }
-    for (const Survivor& s : waiting) if (s.body) add(view.relative(podPlace(physics, s, between)), 3);
     std::sort(blobs.begin(), blobs.end(), [](const Vector4& a, const Vector4& b) { return (a.x * a.x + a.y * a.y + a.z * a.z) / (a.w * a.w) < (b.x * b.x + b.y * b.y + b.z * b.z) / (b.w * b.w); });
     return blobs;
 }

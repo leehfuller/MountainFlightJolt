@@ -13,7 +13,9 @@ namespace {
 constexpr double ROAM = 16000;         // How far from home they wander.
 constexpr float CLEARANCE = 260;       // Metres above the highest ground ahead.
 constexpr float TURN_RATE = 0.34f;     // Radians per second.
-constexpr float CHARGE_TIME = 3.2f, BOLT_SPEED = 1400, BOLT_LIFE = 5;
+constexpr double CHASE_RANGE = 9000;   // Interceptors come after a ship that is this near...
+constexpr double CHASE_CEILING = 9000; // ...and not higher than this.
+constexpr double LOST = 26000;         // When the ship is further away, they look for it.
 constexpr double SEA_ROAM = 8000;      // How far Leviathans wander.
 constexpr double DEEP_ENOUGH = -38;    // The sea floor has to be this low where they swim.
 constexpr double FLOATING = 7.0;       // Height of the middle of a Leviathan on the surface.
@@ -32,6 +34,13 @@ const Kind KINDS[] = {
     {"ECLIPSE", "eclipse.png", 2.5f, 250, 120000, {{{0, 2, 20, 24}, {22, 0, 20, 17}, {-22, 0, 20, 17}, {22, -4, 52, 13}, {-22, -4, 52, 13}, {0, 0, 0, 20}, {0, 0, -22, 15}, {0, 0, -46, 15}, {0, 0, -74, 28}}}},
 };
 const Kind& kindOf(const Reaper& r) { return KINDS[int(r.breed)]; }
+// Their weapons. `ahead` is the cosine of the widest angle between the nose and the ship.
+struct Gun { Vector3 muzzle; double range, ahead; float speed, chargeTime, reload, damage, size; };
+const Gun GUNS[] = {
+    {ReaperBuilder::MUZZLE, 2600, 0.80, 1400, 2.6f, 3.5f, 0.14f, 1.0f},
+    {{0, 0, 44}, 2200, 0.30, 800, 3.0f, 7, 0.14f, 1.5f},
+    {{0, -5, 72}, 14000, -0.2, 4200, 4.0f, 8, 0.20f, 4.0f},
+};
 
 // Works out from the picture of an armour how its surface leans and where it glows, so that it needs no more pictures. Returns an
 // image with the lean in rg, the glow in b and the brightness in a.
@@ -72,14 +81,14 @@ in vec4 vertexColor;        // Edge, random value of the plate, whether it belon
 uniform mat3 axes;          // Also makes it as large as it is.
 uniform vec3 offset;
 uniform float phase;
-uniform int breed;          // 0 interceptor, 1 Leviathan, 2 Eclipse.
+uniform int breed;          // 0 interceptor, 1 Leviathan, 2 Eclipse, 3 ground forces.
 out vec3 local, worldPos, normal;
 out vec2 uv;
 out vec4 look;
 flat out float around;      // Angle of a part of the ring.
 void main() {
     local = vertexPosition; vec3 n = vertexNormal; around = atan(local.y, local.x);
-    int material = int(vertexColor.a * 5.1 + 0.5);
+    int material = int(vertexColor.a * 10.2 + 0.5);
     if (vertexColor.b > 0.5) { // The ring turns.
         float a = mod(time * 0.30, 6.2831853), c = cos(a), s = sin(a); mat2 spin = mat2(c, s, -s, c);
         local.xy = spin * local.xy; n.xy = spin * n.xy;
@@ -88,7 +97,7 @@ void main() {
     float breath = sin(time * 1.5 + phase - local.z * 0.10 + vertexColor.g * 1.5), pulse = pow(0.5 + 0.5 * sin(time * 3.1 + phase - local.z * 0.42), 3.0);
     float swell = material == 1 ? 0.06 * breath + 0.13 * pulse : material == 0 ? 0.085 * breath * smoothstep(42.0, 24.0, local.z) : 0.0;
     local += n * swell * (vertexColor.b > 0.5 ? 0.0 : 1.0);
-    local.y += 0.10 * sin(time * 1.5 + phase) * smoothstep(8.0, 40.0, local.z);
+    if (breed != 3) local.y += 0.10 * sin(time * 1.5 + phase) * smoothstep(8.0, 40.0, local.z);
     worldPos = offset + axes * local;
     if (breed == 1) { // Seen through the waves, whatever is on the other side of them sways and looks nearer to the surface.
         float h = radiusAt(worldPos) - PLANET;
@@ -113,6 +122,8 @@ uniform mat3 axes;
 uniform vec3 offset;
 uniform int breed;
 uniform float phase, charge, flash, sunlight;
+uniform float travel;      // How far the tracks have run.
+uniform vec3 muzzle;       // Where the plasma gathers.
 out vec4 finalColor;
 float bright(vec2 p) { return texture(relief, p).a; }
 float noise(vec3 p) { return textureLod(cloudNoise, p, 0.0).g; }
@@ -132,7 +143,8 @@ void main() {
     lightAt(radiusAt(offset), dot(up, sunDir)); underClouds(offset);
     float beat = pow(0.5 + 0.5 * sin(time * 3.1 + phase - local.z * 0.42), 3.0); // Runs from the heart to the blades.
     vec3 color, glow = vec3(0.0); float gloss = 60.0, shine = 0.5;
-    vec3 veinTint = breed == 0 ? vec3(2.6, 0.10, 0.06) : breed == 1 ? vec3(0.10, 2.1, 1.75) : vec3(3.0, 1.02, 0.10);
+    bool red = breed == 0 || breed == 3;
+    vec3 veinTint = red ? vec3(2.6, 0.10, 0.06) : breed == 1 ? vec3(0.10, 2.1, 1.75) : vec3(3.0, 1.02, 0.10);
     float surge = 0.0; // An electric pulse that travels from the engines of the Eclipse to its claws.
     if (breed == 2) { float x = fract(time * 0.16 + phase - local.z * 0.0065); surge = exp(-pow((x - 0.5) * 16.0, 2.0)) + 0.6 * exp(-pow((fract(x + 0.37) - 0.5) * 26.0, 2.0)); beat = 0.15 * beat + 1.1 * surge; }
 
@@ -165,10 +177,17 @@ void main() {
     if (material == 3) { // Inside the engines.
         float deep = uv.y, crack = texture(armour, vec2(uv.x * 2.0, uv.y * 0.6 - time * 0.15)).r;
         glow = mix(vec3(0.75, 0.02, 0.01), vec3(5.0, 1.3, 0.55), smoothstep(0.25, 1.0, deep)) * (0.55 + 2.2 * crack) * (0.85 + 0.15 * sin(time * 31.0 + uv.x * 12.0));
+        if (breed == 3) glow *= 0.55 + 1.6 * charge + 3.0 * flash;
         finalColor = finish(glow, worldPos);
         return;
     }
-    vec2 p = uv * (breed == 0 ? 1.0 : 0.5) + look.g * vec2(0.37, 0.71); // Larger ships have larger plates.
+    if (material == 8) { // Cracks and slits, with embers in them. They flare when the weapon charges.
+        float slit = pow(0.5 + 0.5 * cos(uv.x * 25.13), 1.5), ember = noise(vec3(uv * vec2(1.3, 0.7), time * 0.16 + look.g)), hot = smoothstep(0.25, 0.75, ember);
+        glow = mix(vec3(0.30, 0.010, 0.006), vec3(4.2, 0.55, 0.16), hot * slit) * (0.45 + 0.75 * beat + 1.6 * charge * charge + 2.0 * flash);
+        finalColor = finish(glow, worldPos);
+        return;
+    }
+    vec2 p = uv * (red ? 1.0 : 0.5) + look.g * vec2(0.37, 0.71); // Larger ships have larger plates.
     vec3 skin = texture(armour, p).rgb;
     // The picture doubles as relief.
     vec3 px = dFdx(worldPos), py = dFdy(worldPos); vec2 ux = dFdx(p), uy = dFdy(p); float det = ux.x * uy.y - ux.y * uy.x;
@@ -185,7 +204,17 @@ void main() {
     float facing = clamp(dot(n, view), 0.0, 1.0), rim = 1.0 - facing;
     vec3 level = vec3(dot(n, vec3(1.0, 0.0, 0.0)), dot(n, up), dot(n, vec3(0.0, 0.0, 1.0))), around = reflect(-view, n);
     float sky = smoothstep(-0.35, 0.45, dot(around, up));
-    if (material == 1) { // Wet sinew.
+    if (material == 6) { // The links of a track, which run as it drives.
+        float link = uv.y * 0.72 - travel * 0.72, f = fract(link), pad = smoothstep(0.06, 0.16, f) * smoothstep(0.94, 0.84, f), ridge = exp(-pow((f - 0.5) * 9.0, 2.0)), wide = abs(uv.x - 0.5) * 2.0;
+        float guide = smoothstep(0.02, 0.06, abs(wide - 0.55)), wear = bright(vec2(uv.x * 0.5, floor(link) * 0.137 + f * 0.1));
+        color = vec3(0.030, 0.028, 0.034) * (0.25 + pad) * (0.6 + 1.6 * wear) * (0.5 + 0.5 * guide) + vec3(0.16, 0.14, 0.15) * ridge * pad * wear;
+        n = normalize(n + normalize(axes[2]) * (f - 0.5) * 0.5 * pad); gloss = 40.0; shine = 0.45 * pad;
+        glow = vec3(0.55, 0.018, 0.008) * (1.0 - pad) * (0.25 + beat) * 0.6;
+    } else if (material == 7) { // Wheels: dark steel with spokes, and a red hub.
+        float a = uv.x * 6.2831853 + travel * 0.36, spoke = smoothstep(0.1, 0.5, cos(a * 5.0)), rimmed = smoothstep(0.30, 0.22, uv.y);
+        color = vec3(0.035, 0.032, 0.040) * (0.5 + 0.9 * max(spoke, rimmed)) * (0.6 + 2.0 * bright(uv * 0.6 + look.g));
+        glow = vec3(1.5, 0.05, 0.02) * smoothstep(0.90, 0.98, uv.y) * (0.4 + beat); gloss = 50.0; shine = 0.5;
+    } else if (material == 1) { // Wet sinew.
         float fibre = 0.5 + 0.5 * sin(uv.x * 44.0 + 6.0 * skin.g + uv.y * 3.0);
         color = mix(vec3(0.060, 0.008, 0.014), vec3(0.34, 0.040, 0.060), fibre * 0.55 + 0.45 * bright(p * 1.7) * 3.0);
         glow = (breed == 1 ? vec3(0.02, 0.55, 0.48) : breed == 2 ? vec3(1.0, 0.16, 0.02) : vec3(0.85, 0.030, 0.018)) * (0.05 + 0.75 * beat + 0.8 * charge) * smoothstep(0.62, 0.98, fibre) * 0.45;
@@ -202,7 +231,7 @@ void main() {
         color = mix(color, vec3(0.42, 0.34, 0.46), look.r * look.r * 0.40); // Worn edges.
         glow = hue * fresnel * (skyTint * 1.1 * sky + sunTint * 0.06 * sunlight) * 0.62;
         float vein = texture(relief, p).b;
-        glow += veinTint * vein * ((breed == 0 ? 0.10 : breed == 1 ? 0.28 : 0.10) + 1.25 * beat + (breed == 0 ? 1.6 : 0.5) * charge);
+        glow += veinTint * vein * ((breed == 1 ? 0.28 : 0.10) + 1.25 * beat + (red ? 1.6 : 0.5) * charge);
         if (breed == 2) color *= 0.60;
         if (breed == 2) glow += vec3(3.4, 1.7, 0.45) * surge * thread(local.z * 0.35, sin(atan(local.y, local.x) * 2.0 + 0.7 * look.g) * 1.1, look.g);
         gloss = 70.0; shine = 0.10 + 0.5 * patches * bright(p) * 2.0;
@@ -217,7 +246,7 @@ void main() {
     vec3 middle = normalize(view + sunDir);
     result += sunTint * pow(max(dot(n, middle), 0.0), gloss) * shine * sunlight * smoothstep(0.0, 0.1, dot(n, sunDir));
     // The gathering plasma lights up the blades.
-    vec3 from = vec3(0.0, -3.2, 35.0) - local; float near = 1.0 / (1.0 + dot(from, from) * 0.030);
+    vec3 from = muzzle - local; float near = 1.0 / (1.0 + dot(from, from) * 0.030);
     if (breed == 2) { // The ring shines on the spine, and the planet from below.
         vec3 inner = normalize(transpose(axes) * n);
         result += (color + 0.04) * vec3(1.3, 0.48, 0.06) * exp(-pow((local.z + 67.0) / 13.0, 2.0)) * (0.35 + 0.65 * max(dot(inner.xy, normalize(local.xy + 0.001)), 0.0));
@@ -229,7 +258,7 @@ void main() {
         float line = high - 1.8 * (noise(vec3(q.xz * 0.05, time * 0.22)) - 0.25), lace = noise(vec3(q.xz * 0.19, time * 0.15 + q.y * 0.1));
         result = mix(result, vec3(0.82, 0.90, 0.92) * (skyTint * 0.9 + sunTint * 0.35 * sunlight), smoothstep(1.3, 0.0, line) * smoothstep(-1.3, -0.1, high) * smoothstep(0.30, 0.62, lace + 0.25 * smoothstep(0.8, 0.0, line)) * 0.85);
     }
-    if (breed == 0) result += (color + 0.05) * vec3(5.0, 0.75, 1.5) * near * (charge * charge * 0.8 + flash * 2.0) * (0.35 + 0.65 * max(dot(transpose(axes) * n, normalize(from)), 0.0));
+    if (red) result += (color + 0.05) * vec3(5.0, 0.75, 1.5) * near * (charge * charge * 0.8 + flash * 2.0) * (0.35 + 0.65 * max(dot(transpose(axes) * n, normalize(from)), 0.0));
     finalColor = finish(result + glow, worldPos);
 }
 )";
@@ -351,7 +380,8 @@ void ReaperModel::draw(const Reaper& r, const SceneView& view, const AtmosphereR
     skin.set("offset", at);
     skin.set("breed", int(r.breed));
     skin.set("phase", r.phase);
-    skin.set("charge", r.charge);
+    skin.set("charge", std::max(r.charge, r.load));
+    skin.set("muzzle", GUNS[int(r.breed)].muzzle);
     skin.set("flash", r.flash);
     skin.set("sunlight", r.sunlight);
     skin.texture("armour", 0, armour[int(r.breed)].id);
@@ -360,6 +390,26 @@ void ReaperModel::draw(const Reaper& r, const SceneView& view, const AtmosphereR
     drawVertices(body[int(r.breed)]);
     glEnable(GL_CULL_FACE);
 }
+
+void ReaperModel::beginParts(const SceneView& view, const AtmosphereRenderer& air) const {
+    air.apply(skin, view);
+    skin.set("breed", 3);
+    skin.texture("armour", 0, armour[0].id);
+    skin.texture("relief", 1, relief[0].id);
+    glDisable(GL_CULL_FACE);
+}
+void ReaperModel::drawPart(const Mesh& mesh, Vector3 offset, Vector3 x, Vector3 y, Vector3 z, Vector3 muzzle, float phase, float charge, float flash, float sunlight, float travel) const {
+    skin.set("axes", x, y, z);
+    skin.set("offset", offset);
+    skin.set("muzzle", muzzle);
+    skin.set("phase", phase);
+    skin.set("charge", charge);
+    skin.set("flash", flash);
+    skin.set("sunlight", sunlight);
+    skin.set("travel", travel);
+    drawVertices(mesh);
+}
+void ReaperModel::endParts() const { glEnable(GL_CULL_FACE); }
 
 void ReaperModel::bendLight(const std::vector<Reaper>& pack, SceneView& view) {
     float nearest = 12000;
@@ -375,23 +425,24 @@ void ReaperModel::bendLight(const std::vector<Reaper>& pack, SceneView& view) {
     }
 }
 
+void ReaperModel::beginGlow(const SceneView& view, const AtmosphereRenderer& air) const { air.apply(plasma, view); seen = &view; }
+void ReaperModel::ball(Vec3d place, float size, float power, int kind, float seed) const {
+    const Vector3 at = seen->relative(place);
+    if (!seen->sees(at, size)) return;
+    plasma.set("kind", kind); plasma.set("power", power); plasma.set("seed", seed);
+    plasma.set("offset", at); plasma.set("sideways", Vector3Scale(seen->right, size)); plasma.set("upwards", Vector3Scale(seen->up, size));
+    drawVertices(card);
+}
+void ReaperModel::ribbon(Vec3d from, Vec3d to, float width, float power, int kind, float seed) const { // Along a line, turned to the viewer.
+    const Vector3 a = seen->relative(from), b = seen->relative(to), half = Vector3Scale(Vector3Subtract(b, a), 0.5f), at = Vector3Add(a, half);
+    const Vector3 side = Vector3Normalize(Vector3CrossProduct(half, at));
+    plasma.set("kind", kind); plasma.set("power", power); plasma.set("seed", seed);
+    plasma.set("offset", at); plasma.set("sideways", Vector3Scale(side, width)); plasma.set("upwards", half);
+    drawVertices(card);
+}
+
 void ReaperModel::drawGlow(const std::vector<Reaper>& pack, const std::vector<PlasmaBolt>& bolts, const SceneView& view, const AtmosphereRenderer& air) const {
-    air.apply(plasma, view);
-    const Vector3 right = Vector3Normalize(Vector3CrossProduct(view.forward, view.camera.up)), up = Vector3CrossProduct(right, view.forward);
-    const auto ball = [&](Vec3d place, float size, float power, int kind, float seed) {
-        const Vector3 at = view.relative(place);
-        if (!view.sees(at, size)) return;
-        plasma.set("kind", kind); plasma.set("power", power); plasma.set("seed", seed);
-        plasma.set("offset", at); plasma.set("sideways", Vector3Scale(right, size)); plasma.set("upwards", Vector3Scale(up, size));
-        drawVertices(card);
-    };
-    const auto ribbon = [&](Vec3d from, Vec3d to, float width, float power, int kind, float seed) { // Along a line, turned to the viewer.
-        const Vector3 a = view.relative(from), b = view.relative(to), half = Vector3Scale(Vector3Subtract(b, a), 0.5f), at = Vector3Add(a, half);
-        const Vector3 side = Vector3Normalize(Vector3CrossProduct(half, at));
-        plasma.set("kind", kind); plasma.set("power", power); plasma.set("seed", seed);
-        plasma.set("offset", at); plasma.set("sideways", Vector3Scale(side, width)); plasma.set("upwards", half);
-        drawVertices(card);
-    };
+    beginGlow(view, air);
     for (const Reaper& r : pack) {
         const Vector3 at = view.relative(r.place);
         if (Vector3Length(at) > r.sight() || !view.sees(at, r.radius() * 2)) continue;
@@ -404,6 +455,7 @@ void ReaperModel::drawGlow(const std::vector<Reaper>& pack, const std::vector<Pl
                 ball(r.at({27 * s, -3, 9}), 17, 0.09f + 0.08f * r.charge, 5, seed); // The gills.
             }
             ball(r.at({0, 4.8f, 14.5f}), 5, 0.05f + 0.12f * r.charge, 3, seed);
+            if (r.load > 0.02f || r.flash > 0.02f) ball(r.at(GUNS[1].muzzle), 3 + 10 * r.load + 14 * r.flash, 0.3f + 0.8f * r.load + r.flash, 0, seed);
             continue;
         }
         if (r.breed == Breed::Eclipse) {
@@ -412,7 +464,8 @@ void ReaperModel::drawGlow(const std::vector<Reaper>& pack, const std::vector<Pl
                 ribbon(r.at(n), r.at(Vector3Add(n, {0, 0, -48 - 0.05f * r.speed})), 15, 1.1f, 7, seed + float(i) * 0.31f);
                 ball(r.at(Vector3Add(n, {0, 0, -1})), 30, 0.55f, 3, seed);
             }
-            ball(r.at(EclipseBuilder::EYE_AT), 16, 0.16f, 3, seed);
+            ball(r.at(EclipseBuilder::EYE_AT), 16 + 20 * r.load, 0.16f + 0.5f * r.load, 3, seed);
+            if (r.load > 0.02f || r.flash > 0.02f) ball(r.at(GUNS[2].muzzle), 10 + 40 * r.load + 60 * r.flash, 0.3f + 0.9f * r.load + r.flash, 0, seed);
             const float spin = std::fmod(view.time * 0.30f, 2 * PI), t = std::floor(view.time * 1.7f); // The ring turns as in the shader.
             for (int i = 0; i < EclipseBuilder::SEGMENTS; ++i) {
                 const float a = spin + (float(i) + 0.5f) * 2 * PI / float(EclipseBuilder::SEGMENTS);
@@ -440,8 +493,8 @@ void ReaperModel::drawGlow(const std::vector<Reaper>& pack, const std::vector<Pl
     }
     for (const PlasmaBolt& b : bolts) {
         const Vec3d back = toDouble(Vector3Normalize(b.velocity)) * -60;
-        ribbon(b.place, b.place + back, 3.5f, 1.4f, 2, b.age);
-        ball(b.place, 9, 1.6f, 0, b.age);
+        ribbon(b.place, b.place + back * double(b.size), 3.5f * b.size, 1.4f, 2, b.age);
+        ball(b.place, 9 * b.size, 1.6f, 0, b.age);
     }
 }
 
@@ -519,31 +572,48 @@ void ReaperPack::newGoal(Reaper& r) {
     }
 }
 
-void ReaperPack::step(PhysicsWorld& physics, Vec3d ship, float dt) {
+void ReaperPack::step(PhysicsWorld& physics, PlasmaFire& fire, const Prey& prey, float dt) {
+    const Vec3d ship = prey.place;
     before = pack;
     bool watching = false;
     for (Reaper& r : pack) {
-        if (r.breed == Breed::Interceptor) { fly(r, ship, dt); shoot(r, dt); }
-        else if (r.breed == Breed::Leviathan) swim(r, ship, dt);
+        if (r.breed == Breed::Interceptor) { follow(r, prey); fly(r, prey, dt); }
+        else if (r.breed == Breed::Leviathan) swim(r, ship, prey.there, dt);
         else orbit(r, !std::exchange(watching, true), ship, dt);
+        shoot(r, fire, prey, dt);
         touch(r, physics, ship);
         const float light = r.breed == Breed::Eclipse ? 1.0f : terrain.sunlightAt(r.place); // Up there only the planet can be in the way, and the shader knows.
         r.sunlight += (light - r.sunlight) * (1 - std::exp(-4 * dt));
     }
-    std::erase_if(shots, [&](PlasmaBolt& b) {
-        for (int i = 0; i < 4; ++i) { // Short steps, so that it does not skip a ridge.
-            b.place = b.place + toDouble(b.velocity) * (dt / 4);
-            if (altitudeOf(b.place) < terrain.heightAt(b.place)) { hits.push_back(b.place); return true; }
-        }
-        return (b.age += dt) > BOLT_LIFE;
-    });
 }
 
-void ReaperPack::fly(Reaper& r, Vec3d ship, float dt) {
-    const Vec3d up = normalize(r.place);
+// The sky is large. An interceptor that has lost the ship turns up again at the edge of its sight.
+void ReaperPack::follow(Reaper& r, const Prey& prey) {
+    if (!prey.there || nearMoon(prey.place) || altitudeOf(prey.place) > CHASE_CEILING || length(r.place - prey.place) < LOST) return;
+    const double a = std::uniform_real_distribution<double>(-2.6, 2.6)(random), away = 15000;
+    const LocalFrame f = LocalFrame::at(prey.place, length(prey.velocity) > 1 ? prey.velocity : northAt(prey.place));
+    r.home = normalize(prey.place);
+    const Vec3d up = normalize(r.home + (f.x * std::sin(a) + f.z * std::cos(a)) * (away / PLANET_RADIUS));
+    r.place = up * (PLANET_RADIUS + terrain.roughHeightAt(up) + CLEARANCE * 2);
+    r.frame = LocalFrame::at(r.place, prey.place - r.place);
+    r.yaw = r.pitch = r.roll = 0;
+    r.reload = 8;
+    r.burst = 0;
+    newGoal(r);
+    before[size_t(&r - pack.data())] = r;
+}
+
+void ReaperPack::fly(Reaper& r, const Prey& prey, float dt) {
+    const Vec3d up = normalize(r.place), ship = prey.place;
     if (length(r.goal - up) * PLANET_RADIUS < 900) newGoal(r);
-    // Turn towards the goal, or away from the ship and the others if they are too close.
+    const double away = length(ship - r.place), shipHeight = altitudeOf(ship), shipSpeed = length(prey.velocity);
+    // After a few shots it breaks off for a while. Then it comes back.
+    r.wait -= dt;
+    if (r.burst >= 3) { r.burst = 0; r.wait = 14 + 10 * std::uniform_real_distribution<float>(0, 1)(random); newGoal(r); }
+    r.hunting = prey.there && r.wait < 0 && away < CHASE_RANGE && shipHeight > 0 && shipHeight < CHASE_CEILING;
+    // Turn towards the goal, or towards where the ship will be, and away from the ship and the others if they are too close.
     Vector3 to = r.frame.toLocal(r.goal - up);
+    if (r.hunting) to = r.frame.toLocal(ship + prey.velocity * std::min(away / 700, 4.0) - r.place);
     const auto keepAway = [&](Vec3d other, double distance) {
         const Vec3d off = r.place - other; const double d = length(off);
         if (d > 1 && d < distance) to = Vector3Add(Vector3Scale(Vector3Normalize(to), float(d / distance)), Vector3Scale(r.frame.toLocal(off * (1 / d)), 1.5f));
@@ -551,38 +621,53 @@ void ReaperPack::fly(Reaper& r, Vec3d ship, float dt) {
     keepAway(ship, 220);
     for (const Reaper& other : pack) if (&other != &r && other.breed == r.breed) keepAway(other.place, 500);
     const float turn = std::remainder(std::atan2(-to.x, to.z) - r.yaw, 2 * PI);
-    const float rate = std::clamp(turn * 0.8f, -TURN_RATE, TURN_RATE);
+    const float agile = r.hunting ? TURN_RATE * 1.9f : TURN_RATE, rate = std::clamp(turn * (r.hunting ? 1.4f : 0.8f), -agile, agile);
     r.yaw += rate * dt;
     r.roll += (rate / TURN_RATE * 0.95f + 0.05f * std::sin(float(GetTime()) * 0.7f + r.phase) - r.roll) * (1 - std::exp(-1.6f * dt));
     // Stay above the highest ground of the next seconds.
     const Vec3d level = r.frame.toPlanet({-std::sin(r.yaw), 0, std::cos(r.yaw)});
     double highest = 0;
     for (int i = 0; i <= 8; ++i) highest = std::max(highest, terrain.clearAt(r.place + level * (i * 200.0)) - i * 45.0);
-    const float error = float(highest + CLEARANCE + 60 * std::sin(GetTime() * 0.21 + r.phase) - altitudeOf(r.place));
-    const float wanted = std::clamp(error / 420, -0.45f, 0.75f);
+    double height = highest + CLEARANCE + 60 * std::sin(GetTime() * 0.21 + r.phase);
+    if (r.hunting) height = std::max(shipHeight + 25 * std::sin(GetTime() * 0.5 + r.phase), highest + 60); // It comes down to the ship, or up.
+    const float error = float(height - altitudeOf(r.place));
+    const float wanted = std::clamp(error / (r.hunting ? 260.0f : 420.0f), -0.55f, 0.85f);
     r.pitch += (wanted - r.pitch) * (1 - std::exp(-1.3f * dt));
-    r.speed += (190 + 50 * std::sin(float(GetTime()) * 0.13f + r.phase) - 60 * r.charge - r.speed) * (1 - std::exp(-0.8f * dt));
+    // It is faster than a ship that only looks at the view, but not than one that runs away.
+    const float pace = r.hunting ? std::clamp(float(shipSpeed * 0.85 + (away - 500) * 0.16), 130.0f, 520.0f) : 190 + 50 * std::sin(float(GetTime()) * 0.13f + r.phase);
+    r.speed += (pace - 40 * r.charge - r.speed) * (1 - std::exp(-0.8f * dt));
     r.place = r.place + r.frame.toPlanet(Vector3Scale(r.forward(), r.speed * dt));
     const double floor = terrain.clearAt(r.place) + 45;
     if (altitudeOf(r.place) < floor) r.place = normalize(r.place) * (PLANET_RADIUS + floor);
     r.frame.moveTo(r.place);
 }
 
-// Now and then an interceptor gathers plasma between its blades and lets go.
-void ReaperPack::shoot(Reaper& r, float dt) {
+// Gathers plasma between its blades or claws when the ship is in front of it, and lets go.
+void ReaperPack::shoot(Reaper& r, PlasmaFire& fire, const Prey& prey, float dt) {
+    const Gun& gun = GUNS[int(r.breed)];
+    float& charge = r.breed == Breed::Interceptor ? r.charge : r.load; // The charge of a Leviathan is its excitement.
     r.flash *= std::exp(-4 * dt);
-    if ((r.wait -= dt) >= 0) return;
-    r.charge += dt / CHARGE_TIME;
-    if (r.charge < 1) return;
-    const Vector3 aim = Vector3Normalize(Vector3Add(r.forward(), {0, -0.10f, 0}));
-    shots.push_back({r.at(ReaperBuilder::MUZZLE), toFloat(r.frame.toPlanet(Vector3Scale(aim, BOLT_SPEED)))});
-    r.charge = 0; r.flash = 1; r.wait = 7 + 9 * std::uniform_real_distribution<float>(0, 1)(random);
+    r.reload -= dt;
+    const Vec3d muzzle = r.at(gun.muzzle), off = prey.place - muzzle;
+    const double away = length(off);
+    if (r.breed == Breed::Eclipse) r.hunting = prey.there && altitudeOf(prey.place) > 30000 && !nearMoon(prey.place) && away < gun.range;
+    const bool good = r.hunting && away < gun.range && away > 60 && dot(off, r.frame.toPlanet(r.forward())) > gun.ahead * away;
+    if (charge <= 0) {
+        if (!good || r.reload > 0 || !fire.mayCharge()) return;
+        fire.charged();
+    }
+    charge = std::max(charge + (good ? 1 : -1) * dt / gun.chargeTime, 0.0f);
+    if (charge < 1) return;
+    fire.fire(muzzle, fire.aim(muzzle, prey, gun.speed), gun.speed, gun.damage, gun.size);
+    charge = 0; r.flash = 1; ++r.burst;
+    r.reload = gun.reload * (0.8f + 0.6f * fire.part());
 }
 
-void ReaperPack::swim(Reaper& r, Vec3d ship, float dt) {
+void ReaperPack::swim(Reaper& r, Vec3d ship, bool prey, float dt) {
     const Vec3d up = normalize(r.place), off = ship - r.place;
     const double away = std::max(length(off), 1.0), shipHeight = altitudeOf(ship), here = altitudeOf(r.place);
-    const bool hunting = away < HUNTS_WITHIN && shipHeight < 500 && terrain.floorAt(ship) < DEEP_ENOUGH;
+    const bool hunting = away < HUNTS_WITHIN && shipHeight < 500 && terrain.floorAt(ship) < DEEP_ENOUGH && prey;
+    r.hunting = hunting;
     r.charge += ((hunting ? 1.0f : 0.0f) - r.charge) * (1 - std::exp(-0.7f * dt));
     if (length(r.goal - up) * PLANET_RADIUS < 700) newGoal(r);
     if ((r.thinking -= dt) < 0) { // Looks ahead a few times per second, for a way where the sea stays deep.
@@ -687,5 +772,4 @@ std::vector<Reaper> ReaperPack::between(double t) const {
     }
     return result;
 }
-std::vector<Vec3d> ReaperPack::takeHits() { return std::exchange(hits, {}); }
 std::vector<ReaperPack::Plunge> ReaperPack::takePlunges() { return std::exchange(plunges, {}); }

@@ -23,6 +23,7 @@ struct SceneView {
     bool citySeen = false, citySunny = false; // Whether it is near enough to be seen, and whether its buildings cast shadows.
     Matrix cityShadow{};
     unsigned cityShadowMap = 0;
+    unsigned citySkins = 0; // See city_skins.h.
 
     Vector3 lampAt{}, lampDir{0, 0, 1}; // The ship's searchlight, for dark water.
     float lampPower = 0;
@@ -68,4 +69,4 @@ struct SceneView {
 // Texture slots while drawing the scene.
 enum Slot { SLOT_HEIGHT, SLOT_PARENT_HEIGHT, SLOT_SURFACE, SLOT_PARENT_SURFACE, SLOT_COVER, SLOT_DETAIL, SLOT_FOLIAGE = SLOT_DETAIL + 5,
             SLOT_CLIMATE, SLOT_REGION, SLOT_FEATURE, SLOT_SHIP_SHADOW, SLOT_AIR, SLOT_SUNLIGHT, SLOT_CLOUDS, SLOT_WEATHER,
-            SLOT_WILD, SLOT_SETTLED, SLOT_BLOCKS, SLOT_CITY_SHADOW, SLOT_COUNT };
+            SLOT_WILD, SLOT_SETTLED, SLOT_BLOCKS, SLOT_CITY_SHADOW, SLOT_CITY_SKINS, SLOT_COUNT };

@@ -106,8 +106,12 @@ struct ChaseCamera {
 
     Vector3 forward{0, 0, 1}, up{0, 1, 0};
     float speed = 0, lift = 0; // Smoothed share of the top speed, and metres added to see over the ground.
+    float close = 0;           // 1 while the ship stands on the ground. Then the camera comes nearer,
+    float around = 0.6f, above = 0.12f; // and the mouse turns it around the ship. Radians from behind, and from level.
 
     void snap(const FlightController& flight) { forward = flight.forward(); up = flight.up(); speed = flight.speed / FlightController::MAX_SPEED; lift = 0; }
+
+    void look(Vector2 mouse) { around = std::remainder(around + mouse.x * 0.0025f, 2 * PI); above = std::clamp(above + mouse.y * 0.002f, -0.05f, 1.2f); }
 
     // The angles in this file are for screens from 16:10 to 16:9. Wider screens see more at the sides, but with a smaller angle up
     // and down, or everything at the edges would be stretched. Narrow ones get a larger angle, or the ship would not fit.
@@ -118,15 +122,19 @@ struct ChaseCamera {
 
     // heightAt(x, z) is the height of the ground or the sea floor. Keeps the ground from coming between the camera and the ship.
     template <class HeightAt>
-    Camera3D update(const FlightController& flight, Vector3 ship, float shipSpeed, float dt, const HeightAt& heightAt) {
+    Camera3D update(const FlightController& flight, Vector3 ship, float shipSpeed, bool landed, float dt, const HeightAt& heightAt) {
         const float follow = 1 - std::exp(-FOLLOW * dt), slow = 1 - std::exp(-1.8f * dt);
         forward = Vector3Normalize(Vector3Lerp(forward, flight.forward(), follow));
         up = Vector3Lerp(up, flight.up(), follow);
         up = Vector3Normalize(Vector3Subtract(up, Vector3Scale(forward, Vector3DotProduct(up, forward))));
         speed += (std::sqrt(std::clamp(shipSpeed / FlightController::MAX_SPEED, 0.0f, 1.0f)) - speed) * slow;
 
-        const float distance = DISTANCE + SPEED_DISTANCE * speed;
-        Vector3 at = Vector3Add(ship, Vector3Add(Vector3Scale(forward, -distance), Vector3Scale(up, HEIGHT)));
+        close += (float(landed) - close) * (1 - std::exp(-1.2f * dt));
+        const float distance = Lerp(DISTANCE + SPEED_DISTANCE * speed, 34, close);
+        if (!landed && close < 0.02f) { around = 0.6f; above = 0.12f; }
+        // Where it looks, and how high it is over that line.
+        const Vector3 ahead = Vector3RotateByAxisAngle(Vector3RotateByAxisAngle(forward, Vector3CrossProduct(forward, up), -above * close), up, around * close);
+        Vector3 at = Vector3Add(ship, Vector3Add(Vector3Scale(ahead, -distance), Vector3Scale(up, Lerp(HEIGHT, 0, close))));
         float needed = 0;
         for (int i = 2; i <= 8; ++i) {
             const float part = float(i) / 8;
@@ -138,7 +146,7 @@ struct ChaseCamera {
 
         Camera3D camera{};
         camera.position = at;
-        camera.target = Vector3Add(ship, Vector3Add(Vector3Scale(forward, 60), Vector3Scale(up, 1.5f)));
+        camera.target = Vector3Add(ship, Vector3Add(Vector3Scale(ahead, Lerp(60, 4, close)), Vector3Scale(up, Lerp(1.5f, -3.5f, close))));
         camera.up = up;
         camera.fovy = FOV + SPEED_FOV * speed;
         camera.projection = CAMERA_PERSPECTIVE;

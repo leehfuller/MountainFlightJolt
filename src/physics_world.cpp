@@ -35,7 +35,7 @@ constexpr double GROUND_RANGE = 1600;    // How far from the ship the ground is 
 constexpr int GROUND_SAMPLES = 136;      // Along one side of a tile, about 8 m apart.
 constexpr float GRAVITY = 9.81f;
 
-namespace Layers { constexpr JPH::ObjectLayer STILL = 0, MOVING = 1; }
+namespace Layers { constexpr JPH::ObjectLayer STILL = 0, MOVING = 1, DEBRIS = 2, GHOST = 3; }
 namespace Broad { constexpr JPH::BroadPhaseLayer STILL{0}, MOVING{1}; }
 class BroadLayers final : public JPH::BroadPhaseLayerInterface {
 public:
@@ -47,11 +47,14 @@ public:
 };
 class PairFilter final : public JPH::ObjectLayerPairFilter {
 public:
-    bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override { return a == Layers::MOVING || b == Layers::MOVING; }
+    bool ShouldCollide(JPH::ObjectLayer a, JPH::ObjectLayer b) const override {
+        if (a == Layers::GHOST || b == Layers::GHOST || (a == Layers::DEBRIS && b == Layers::DEBRIS)) return false; // Pieces start inside each other.
+        return a != Layers::STILL || b != Layers::STILL;
+    }
 };
 class BroadFilter final : public JPH::ObjectVsBroadPhaseLayerFilter {
 public:
-    bool ShouldCollide(JPH::ObjectLayer layer, JPH::BroadPhaseLayer broad) const override { return layer == Layers::MOVING || broad == Broad::MOVING; }
+    bool ShouldCollide(JPH::ObjectLayer layer, JPH::BroadPhaseLayer broad) const override { return layer != Layers::GHOST && (layer != Layers::STILL || broad == Broad::MOVING); }
 };
 
 JPH::Vec3 jolt(Vector3 v) { return {v.x, v.y, v.z}; }
@@ -305,6 +308,23 @@ struct PhysicsWorld::Inside final : JPH::ContactListener {
         }
     }
 
+    // Pieces of a wreck have to stay above the ground where Jolt does not know any: on the moon, and far from the ship.
+    void keepAbove(const Item& item) {
+        const Vec3d at = global(bodies().GetPosition(item.body));
+        const double high = nearMoon(at) ? length(at - MOON_PLACE) - MOON_RADIUS : altitudeOf(at);
+        if (high > 6000) return;
+        const double over = nearMoon(at) ? high - moon.heightAt(normalize(at - MOON_PLACE)) - item.size : high - terrain.floorAt(at);
+        if (over > 0) return;
+        const JPH::Vec3 up = jolt(toFloat(upFrom(at)));
+        JPH::Vec3 v = bodies().GetLinearVelocity(item.body);
+        const float down = std::min(v.Dot(up), 0.0f);
+        v -= up * down;                                          // It slides and tumbles on, slower every time...
+        v = v * 0.97f + up * (down < -4 ? -down * 0.3f : 0.0f); // ...and bounces if it was fast.
+        bodies().SetPosition(item.body, local(at - upFrom(at) * over), JPH::EActivation::Activate);
+        bodies().SetLinearVelocity(item.body, v.Length() < 0.3f ? JPH::Vec3::sZero() : v);
+        bodies().SetAngularVelocity(item.body, bodies().GetAngularVelocity(item.body) * 0.95f);
+    }
+
     void OnContactAdded(const JPH::Body& a, const JPH::Body& b, const JPH::ContactManifold& contact, JPH::ContactSettings&) override {
         const JPH::RVec3 at = contact.GetWorldSpaceContactPointOn1(0);
         const float speed = (a.GetPointVelocity(at) - b.GetPointVelocity(at)).Dot(contact.mWorldSpaceNormal);
@@ -427,6 +447,8 @@ void PhysicsWorld::settle() {
     in->system.OptimizeBroadPhase();
 }
 
+void PhysicsWorld::ghost(bool on) { in->bodies().SetObjectLayer(in->ship, on ? Layers::GHOST : Layers::MOVING); }
+
 void PhysicsWorld::moveShip(Vec3d place) {
     in->bodies().SetPosition(in->ship, in->local(place), JPH::EActivation::Activate);
     in->bodies().SetLinearVelocity(in->ship, JPH::Vec3::sZero());
@@ -438,7 +460,7 @@ void PhysicsWorld::step(Vec3d velocity) {
     in->shiftOrigin();
     const Vec3d at = ship();
     in->shipBefore = at;
-    const JPH::Vec3 gravity = jolt(toFloat(upFrom(at) * -GRAVITY));
+    const JPH::Vec3 gravity = jolt(toFloat(upFrom(at) * (nearMoon(at) ? -1.62 : altitudeOf(at) > 45000 ? 0.0 : -double(GRAVITY))));
     for (auto& [id, item] : in->items) {
         item.before = in->poseOf(item.body);
         if (item.buoyancy <= 0 || altitudeOf(item.before.place) > item.size * 2 || !in->bodies().IsActive(item.body)) continue;
@@ -448,6 +470,8 @@ void PhysicsWorld::step(Vec3d velocity) {
     in->system.SetGravity(gravity);
     in->bodies().SetLinearVelocity(in->ship, jolt(toFloat(velocity)));
     in->system.Update(float(STEP), 1, &in->allocator, &in->jobs);
+    for (const auto& [id, item] : in->items) if (item.thing == Thing::Debris) in->keepAbove(item);
+    if (in->bodies().GetObjectLayer(in->ship) == Layers::GHOST) return;
     if (nearMoon(at)) { in->landOnMoon(at, velocity); return; }
     // A safety net: in a narrow gap, or where the ground has not arrived yet, the ship can end up below it. Put it back.
     const Vec3d now = ship();
@@ -465,7 +489,6 @@ int PhysicsWorld::add(Thing thing, const Pose& pose, float size, int variant) {
     JPH::Ref<JPH::ShapeSettings> shape;
     if (thing == Thing::Crate) shape = new JPH::BoxShapeSettings(JPH::Vec3::sReplicate(size), 0.05f * size);
     else if (thing == Thing::Barrel) shape = new JPH::CylinderShapeSettings(size, size * Props::BARREL_WIDTH, 0.05f * size);
-    else if (thing == Thing::Pod) shape = new JPH::CapsuleShapeSettings(size * Props::POD_LENGTH, size);
     else if (thing == Thing::Mast) shape = new JPH::BoxShapeSettings(JPH::Vec3(size * Props::MAST_WIDTH, size, size * Props::MAST_WIDTH));
     else if (thing == Thing::Enemy) shape = new JPH::SphereShapeSettings(size);
     else {
@@ -487,7 +510,24 @@ int PhysicsWorld::add(Thing thing, const Pose& pose, float size, int variant) {
     const JPH::BodyID body = in->bodies().CreateAndAddBody(settings, still ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
     if (body.IsInvalid()) return 0;
     const bool cargo = thing == Thing::Crate || thing == Thing::Barrel;
-    in->items[in->nextItem] = {body, pose, thing, size, still || enemy ? 0.0f : thing == Thing::Pod ? 2.0f : cargo && variant == 0 ? 1.5f : cargo ? 0.6f : 0.4f};
+    in->items[in->nextItem] = {body, pose, thing, size, still || enemy ? 0.0f : cargo && variant == 0 ? 1.5f : cargo ? 0.6f : 0.4f};
+    return in->nextItem++;
+}
+
+int PhysicsWorld::addDebris(const Pose& pose, Vector3 half, Vector3 velocity, Vector3 spin) {
+    const JPH::Vec3 size = JPH::Vec3::sMax(jolt(half) * 0.75f, JPH::Vec3::sReplicate(0.15f)); // The pieces are not as full as a box.
+    JPH::BodyCreationSettings settings(new JPH::BoxShape(size, 0.05f), in->local(pose.place), jolt(pose.turn), JPH::EMotionType::Dynamic, Layers::DEBRIS);
+    settings.mUserData = JPH::uint64(Thing::Debris);
+    settings.mFriction = 0.75f;
+    settings.mRestitution = 0.25f;
+    settings.mLinearDamping = altitudeOf(pose.place) < 45000 ? 0.06f : 0.0f;
+    settings.mAngularDamping = altitudeOf(pose.place) < 45000 ? 0.25f : 0.02f;
+    settings.mMotionQuality = JPH::EMotionQuality::LinearCast;
+    settings.mLinearVelocity = jolt(velocity);
+    settings.mAngularVelocity = jolt(spin);
+    const JPH::BodyID body = in->bodies().CreateAndAddBody(settings, JPH::EActivation::Activate);
+    if (body.IsInvalid()) return 0;
+    in->items[in->nextItem] = {body, pose, Thing::Debris, std::min({half.x, half.y, half.z}) * 0.75f, 0.35f};
     return in->nextItem++;
 }
 
