@@ -44,7 +44,7 @@ cmake --build build --parallel
 | Space / C | Vertical thrusters up / down |
 | Left Shift | Boost for the keyboard thrusters (245 to 1,500 m/s) |
 | V | Switch between the view from behind and the view from the bridge |
-| Tab | Re-create the world: a new, random one to explore |
+| Tab | Re-create the world: a new, random one to explore (every start of the game gives one too) |
 | T | Go to orbit, 40 km up |
 | R | Return to the start of this world |
 | F1 | Toggle help |

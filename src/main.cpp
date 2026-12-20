@@ -19,7 +19,6 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 namespace {
 constexpr double START_HEIGHT = 340, ORBIT_HEIGHT = 40000;
-constexpr uint32_t FIRST_WORLD = 27; // A jungle coast below a volcano.
 
 struct Start { Vec3d position, heading; };
 // Looks for a place by daylight with a clear way ahead, something tall in view, and both land and sea.
@@ -84,10 +83,7 @@ void loadingScreen(const char* text) {
 class Game {
 public:
     Game() {
-        const double began = GetTime();
-        world = std::make_unique<World>(FIRST_WORLD);
-        restart();
-        TraceLog(LOG_INFO, "LOADING: Ready after %.1f s", GetTime() - began);
+        newWorld();
     }
     void frame() {
         const float dt = std::min(GetFrameTime(), 0.05f);
@@ -124,6 +120,16 @@ private:
         accumulator = 0;
         shake = flash = 0;
     }
+    void newWorld() { // A different one every time.
+        const double began = GetTime();
+        const uint32_t seed = randomSeed();
+        drawnWorld = nullptr;
+        world.reset(); // First free the old world: two of them may not fit in graphics memory.
+        world = std::make_unique<World>(seed);
+        restart();
+        settling = 3;
+        TraceLog(LOG_INFO, "LOADING: World %u ready after %.1f s", seed, GetTime() - began);
+    }
     void restart() { goTo(world->start.position, world->start.heading); sunlight = world->terrain.sunlightAt(world->start.position); }
 
     void keys() {
@@ -139,13 +145,7 @@ private:
         }
         if (IsKeyPressed(KEY_TAB) && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT)) { // Alt+Tab only switches windows.
             loadingScreen("Creating a new world...");
-            const double began = GetTime();
-            drawnWorld = nullptr;
-            world.reset(); // First free the old world: two of them may not fit in graphics memory.
-            world = std::make_unique<World>(randomSeed());
-            restart();
-            settling = 3;
-            TraceLog(LOG_INFO, "LOADING: New world ready after %.1f s", GetTime() - began);
+            newWorld();
         }
     }
 

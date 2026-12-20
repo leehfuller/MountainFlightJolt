@@ -46,4 +46,4 @@ What stands on a tile follows from the tile's place and the seed, so it is the s
 
 ## New worlds
 
-`World` in `main.cpp` owns everything that belongs to one world. Tab deletes it and makes another with a random seed. `findStart` looks for a sunny place with a clear way ahead, high ground in view, and both land and sea.
+`World` in `main.cpp` owns everything that belongs to one world. `Game::newWorld` makes one with a random seed, at the start of the game and again for Tab, which first deletes the old one. The log shows the seed (`LOADING: World ...`). `findStart` looks for a sunny place with a clear way ahead, high ground in view, and both land and sea.
