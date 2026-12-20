@@ -1,8 +1,10 @@
 // Everything solid, simulated by Jolt: the ship, the ground near it, and loose and fixed things.
 //
 // Jolt works with floats, so its coordinates are metres from an origin that follows the ship. Whenever the ship is a few
-// kilometres away from the origin, everything is shifted back. The ground comes and goes tile by tile.
+// kilometres away from the origin, everything is shifted back. The ground comes and goes tile by tile. On the moon the ship is the only
+// thing that moves, so there it is simply kept above the exact shape of the ground.
 #pragma once
+#include "moon.h"
 #include "terrain_system.h"
 
 #include <memory>
@@ -27,7 +29,7 @@ public:
     static constexpr double STEP = 1.0 / 60;
     static constexpr float SHIP_RADIUS = 12.0f; // The collision ball. The engines just fit inside it; the nose sticks out.
 
-    explicit PhysicsWorld(const TerrainSystem& terrain); // Throws std::runtime_error on failure.
+    PhysicsWorld(const TerrainSystem& terrain, const MoonShape& moon); // Throws std::runtime_error on failure.
     ~PhysicsWorld();
     PhysicsWorld(const PhysicsWorld&) = delete;
     PhysicsWorld& operator=(const PhysicsWorld&) = delete;
@@ -46,6 +48,8 @@ public:
     // and barrels with variant 1). Spires, masts, wrecks, ruins and arches stand still. Enemies go where moveEnemy() says.
     // size is the radius or half the height, whichever fits the shape. See props.h for the shapes.
     int add(Thing thing, const Pose& pose, float size, int variant = 0);
+    struct Block { Vector3 at, half; }; // A box along the axes of a frame.
+    int addBuilding(Vec3d place, const LocalFrame& frame, const std::vector<Block>& blocks); // Stands still.
     void remove(int id);
     Pose pose(int id, double t) const;
     Vector3 velocityOf(int id) const;

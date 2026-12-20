@@ -252,7 +252,7 @@ bool WorldObjects::update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, fl
     for (Puff& p : puffs) {
         p.age += dt;
         p.place = p.place + toDouble(p.velocity) * dt;
-        if (p.spark) p.velocity = Vector3Subtract(p.velocity, Vector3Scale(toFloat(normalize(p.place)), 30 * dt));
+        if (p.spark) p.velocity = Vector3Subtract(p.velocity, Vector3Scale(toFloat(upFrom(p.place)), 30 * dt));
         else p.velocity = Vector3Scale(p.velocity, std::exp(-1.6f * dt));
     }
     std::erase_if(puffs, [](const Puff& p) { return p.age >= p.life; });
@@ -280,9 +280,9 @@ bool WorldObjects::update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, fl
 }
 
 void WorldObjects::burst(const Impact& hit, float strength) {
-    const bool hard = hit.a != Thing::Ground && hit.b != Thing::Ground, deep = !hard && altitudeOf(hit.place) < -1;
+    const bool hard = hit.a != Thing::Ground && hit.b != Thing::Ground, deep = !hard && altitudeOf(hit.place) < -1, moon = nearMoon(hit.place);
     std::uniform_real_distribution<float> part(-1, 1);
-    const Vector3 up = toFloat(normalize(hit.place));
+    const Vector3 up = toFloat(upFrom(hit.place));
     const int dust = int(3 + 7 * strength), sparks = deep ? 0 : int((hard ? 10 : 5) * strength);
     for (int i = 0; i < dust + sparks && puffs.size() < MOST_PUFFS; ++i) {
         const bool spark = i >= dust;
@@ -290,8 +290,18 @@ void WorldObjects::burst(const Impact& hit, float strength) {
         const float push = spark ? 45.0f : 14.0f;
         const Vector3 v = Vector3Scale(Vector3Add(any, Vector3Scale(up, spark ? 0.9f : 0.6f)), push * (0.4f + strength));
         puffs.push_back({hit.place + toDouble(Vector3Scale(any, 4)), v, 0, spark ? 0.5f + 0.4f * std::fabs(any.x) : 1.2f + 1.2f * std::fabs(any.y), spark ? 0.35f : 5 + 9 * strength,
-                         spark ? paint(1, 0.62f, 0.22f) : deep ? paint(0.42f, 0.40f, 0.34f) : paint(0.45f, 0.38f, 0.30f), spark});
+                         spark ? paint(1, 0.62f, 0.22f) : deep ? paint(0.42f, 0.40f, 0.34f) : moon ? paint(0.30f, 0.29f, 0.27f) : paint(0.45f, 0.38f, 0.30f), spark});
     }
+}
+
+void WorldObjects::blow(Vec3d ground, Vec3d along, float strength) {
+    std::uniform_real_distribution<float> part(-1, 1);
+    const Vec3d up = upFrom(ground), side = cross(up, along);
+    if (puffs.size() >= MOST_PUFFS * 2 / 3) return;
+    const float turn = part(random) * PI;
+    const Vec3d out = along * double(std::cos(turn)) + side * double(std::sin(turn));
+    puffs.push_back({ground + out * (4 + 6.0 * std::fabs(part(random))) + up, toFloat(out * (10 + 26.0 * strength) + along * (14.0 * strength) + up * (3 + 4.0 * std::fabs(part(random)))), 0, 0.9f + 0.8f * std::fabs(part(random)), 4 + 8 * strength,
+                     paint(0.30f, 0.29f, 0.27f), false});
 }
 
 Vec3d WorldObjects::podPlace(const PhysicsWorld& physics, const Survivor& s, double between) const { return s.body ? physics.pose(s.body, between).place : s.place; }

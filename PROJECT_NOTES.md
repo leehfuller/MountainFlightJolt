@@ -10,7 +10,7 @@ Drawing order: `AtmosphereRenderer::begin`, all solid things, `PlanetRenderer::d
 
 Work that comes in bursts is spread out. `TerrainSystem::update` makes a few tiles per frame, `WorldObjects::update` and `PhysicsWorld::streamCity` stop after about a millisecond, and shapes of ground are made on another thread. Textures and buffers for tiles are all made when a world is loaded and used again (`spare`, `spareBuffers`). Heavy collision shapes are made once at size 1 (`JoltSetup::shapes`) and scaled.
 
-A graphics driver first runs a simple version of a new shader, up to fifty times slower, and replaces it some seconds later. `Game::warmUp` therefore draws behind the loading screen until frames are quick, and `warmUpEverywhere` does so under water, in space and at night at the first start. If you add a shader, make sure one of these places uses it.
+A graphics driver first runs a simple version of a new shader, up to fifty times slower, and replaces it some seconds later. `Game::warmUp` therefore draws behind the loading screen until frames are quick, and `warmUpEverywhere` does so under water, in space, at night and behind each large Reaper at the first start. If you add a shader, make sure one of these places uses it.
 
 `SceneView::width` and `height` are the size of the scene, which can be smaller than the window (`windowWidth`, `windowHeight`). The targets in `AtmosphereRenderer` keep the size of the window and are only partly filled, so shaders must divide by `textureSize` and not by `screen` when they read them with `texture`.
 
@@ -68,7 +68,33 @@ Jolt is compiled with `/fp:precise` on Windows. With its own `/fp:fast`, MSVC 19
 
 What stands on a tile follows from the tile's place and the seed, so it is the same on every visit. Things appear only where the ground is already solid. `props.h` holds the shapes for both the physics and the pictures.
 
-`ReaperPack::step` flies the Reapers with the same yaw, pitch and roll as the ship. They only have a body in the physics while the ship is near. `ReaperBuilder` makes the model from curved surfaces; materials are armour, sinew, eye and engine.
+`ReaperPack::step` flies the Reapers with the same yaw, pitch and roll as the ship. They only have bodies in the physics while the ship is near: the balls listed in `KINDS` in `reaper.cpp`, which also holds the size, the picture and the range of sight of each `Breed`.
+
+`BioBuilder` has the shapes: curved surfaces, strands, horns, fins, blades, engines and the head. `ReaperBuilder`, `LeviathanBuilder` and `EclipseBuilder` put them together, in units that `Reaper::size` turns into metres. Vertex colours carry the edge, a random value of the plate, whether the part belongs to the turning ring, and the material: armour, sinew, eye, engine, gill or energy. No normal or glow maps are stored. `reliefOf` works them out from each armour picture while loading, so a new picture only has to replace the old file.
+
+`Reaper::swimmer` tells `WaterEffects::follow` where a Leviathan touches the water. That makes spray, and `wake` in `SEA_GLSL` draws the foam trails from its place, direction and turn alone. Its numbers fit the hulls in `leviathan_builder.h`, so change both together.
+
+`ReaperModel::bendLight` puts the ring of the nearest Eclipse into the `SceneView`, and the last shader (`bent` in `sky_shaders.h`) shifts what is behind it. It never takes pixels from things in front, so the cruiser does not show twice.
+
+## Satellites and the station
+
+`IndustrialBuilder` has the basic shapes of the ship and of everything in orbit, and works out how much open sky each corner sees. `INDUSTRIAL_GLSL` in `ship_shaders.h` holds the materials that they share: steel plates, pipes, rust, yellow paint and lamps. The fragment shader in `satellites.cpp` adds solar cells, gold foil, the woven dish, the lens, lit windows, screens and polished steel. `spaceAround` gives it the planet, its clouds and the sun to mirror, without drawing the scene twice.
+
+`OrbitalBuilder` makes one mesh for each `Part`, with the origin where the part turns. `Satellite::pieces` says where each part is now. All motions follow from `Satellite::clock`, so they can be worked out for any moment; only the dish of Atlas remembers where it points. The pictures, the shadow, the lights and the balls for the physics (`Satellite::balls`) all use `pieces`, so a new joint has to be added in one place only.
+
+Horizon has four separate parts: the spindle stands still, the ring and the spokes turn together, and the collars turn at half their speed. Only the nearest craft has a shadow map, and only those within 1.5 km have bodies in the physics. `Satellites::meet` puts the first of each kind in front of a ship that has jumped to orbit.
+
+## The moon
+
+The moon does not turn or move: `MOON_PLACE` and `MOON_RADIUS` in `geometry.h` say where it is. `upFrom(place)` points away from whichever is below, the planet or the moon, and `nearMoon` tells which. `altitudeOf` is always the height over the planet, so the sea, the weather and the cities see a ship that is very high and do nothing.
+
+`MoonShape::heightAt` is the one true height, for the pictures, the physics and the camera. Craters come from cells of ten sizes; only cells that the surface runs through hold one. `heightsOver` gives the same heights for a whole tile at once, by letting each crater add itself where it reaches, so change both together. `MoonTerrain` keeps quadtrees like `TerrainSystem`, but works on spare processor cores, and a tile blends into the next coarser one by its distance and its age.
+
+`FlightController::level` keeps the axes level over the planet or the moon. In between it turns them slowly after the nose, so the ship is never stuck straight up. `cruise` multiplies the speed far from both, and is 1 near them. On the moon there are no ground shapes in Jolt: `landOnMoon` in `physics_world.cpp` checks the way of each step against the exact height and lifts the ship out. The buildings of the nearest colony are one static body made of boxes (`LunarBuilder::solids`).
+
+`Colony` joins modules port to port. Every port is a circle at height `LunarBuilder::MID`; `portsOf` says where they are and `areaOf` how much ground a module needs. To add a module, build it in `LunarBuilder`, give it both, and use it in `plan` or `invent`. Modules turn by quarter turns only. `Colony::pieces` adds everything that moves, from the time alone.
+
+`machine_shaders.h` turns a material number into colour, shine and glow for machines in orbit and on the moon. Each of the two shaders adds its own light, and its own `spaceAround`, which says what a mirror shows. The moon has no air, so its light is the sun, a little light from the planet, the lamps of the colony near the camera, and the ship's searchlight at night.
 
 ## New worlds
 

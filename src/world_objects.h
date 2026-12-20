@@ -24,6 +24,7 @@ public:
     // Call once per frame. Things appear around the ship and go when it leaves. Returns true when somebody was rescued.
     bool update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, float dt);
     void burst(const Impact& impact, float strength); // Dust or sparks.
+    void blow(Vec3d ground, Vec3d along, float strength); // Dust that the engines push over the ground of the moon.
 
     void draw(const PhysicsWorld& physics, const SceneView& view, const AtmosphereRenderer& air, unsigned rockTexture, double between);
     void drawGlow(const PhysicsWorld& physics, const SceneView& view, const AtmosphereRenderer& air, double between); // See-through: beacons and dust. After the sky.

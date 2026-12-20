@@ -1,10 +1,12 @@
 // MountainFlight: C++20 / raylib 6.2 / Jolt Physics 5.6
-// Fly a salvage ship around a whole planet, rescue people, and keep an eye on the Reapers.
+// Fly a salvage ship around a whole planet and its moon, rescue people, and keep an eye on the Reapers.
 #include "city_renderer.h"
 #include "frame_timer.h"
 #include "hud.h"
+#include "moon_renderer.h"
 #include "physics_world.h"
 #include "planet_renderer.h"
+#include "satellites.h"
 #include "sea_life.h"
 #include "ship.h"
 #include "weather.h"
@@ -78,12 +80,14 @@ Start findStart(const TerrainSystem& terrain, uint32_t seed) {
 // Everything that is made again for a new world.
 struct World {
     TerrainSystem terrain;
+    Moon moon;
     Start start;
     PhysicsWorld physics;
     WorldObjects objects;
     ReaperPack reapers;
+    Satellites satellites;
     WeatherSystem weather;
-    explicit World(uint32_t seed) : terrain(seed), start(findStart(terrain, seed)), physics(terrain), objects(terrain, seed), reapers(terrain, seed, start.position, start.heading), weather(seed, start.position, start.heading) {
+    explicit World(uint32_t seed) : terrain(seed), moon(seed), start(findStart(terrain, seed)), physics(terrain, moon.shape), objects(terrain, seed), reapers(terrain, seed, start.position, start.heading), satellites(seed, start.position, start.heading), weather(seed, start.position, start.heading) {
         terrain.prepare(start.position * (PLANET_RADIUS + START_HEIGHT + 600));
         // The small details are known now, so the height can be exact: over the highest ground of the first kilometre.
         double ground = 0;
@@ -127,6 +131,10 @@ public:
     Game() {
         newWorld();
     }
+    ~Game() { moonRenderer.show(nullptr); } // Its threads still read the moon of this world, which goes first.
+    Game(const Game&) = delete;
+    Game& operator=(const Game&) = delete;
+    bool closed() const { return closing; }
     void frame() {
         if (IsWindowMinimized()) { // Nothing to see, so let the computer rest. The flight goes on afterwards.
             BeginDrawing();
@@ -151,8 +159,10 @@ private:
     AtmosphereRenderer air;
     PlanetRenderer planet;
     CityRenderer cities;
+    MoonRenderer moonRenderer;
     ShipModel ship;
     ReaperModel reaperModel;
+    SatelliteModel satelliteModel;
     RainRenderer rain;
     SeaLife seaLife;
     WaterEffects water;
@@ -165,7 +175,13 @@ private:
     Sharpness sharpness;
     std::random_device randomSeed;
     const City* visited = nullptr; // The last one that the ship flew into.
+    const Satellite* passed = nullptr; // The last one that it came close to.
+    const Colony* solidColony = nullptr; // The one whose buildings the ship can hit,
+    int colonyBody = 0;                  // and what they are in the physics.
+    const Colony* landed = nullptr;      // The last one that the ship reached.
+    float untilDust = 0;
     const World* drawnWorld = nullptr; // Whose weather the clouds show.
+    bool closing = false; // The window was closed while a world was loading.
     bool covered = false; // By the loading screen.
     bool warm = false;    // Whether the graphics driver has seen everything.
     bool fromBridge = false, showHelp = true, boosted = false;
@@ -176,8 +192,10 @@ private:
 
     void goTo(Vec3d place, Vec3d heading) {
         world->terrain.prepare(place);
+        moonRenderer.prepare(place);
         flight.start(place, heading);
         world->physics.moveShip(place);
+        streamColony();
         for (int i = 0; i < 40; ++i) world->physics.streamCity(world->terrain.cities().near(place, 1500), {});
         world->physics.settle();
         chase.snap(flight);
@@ -185,15 +203,41 @@ private:
         shake = flash = 0;
         water.clear();
     }
+    // A view of a colony from some way off, with the sun on its front.
+    void goToMoon(const Colony& c) {
+        const Vec3d up = c.frame.y, from = c.place + c.frame.z * 1650 + c.frame.x * -350;
+        Vec3d place = MOON_PLACE + normalize(from - MOON_PLACE) * (length(c.place - MOON_PLACE) + 430);
+        place = place + up * std::max(260 - world->moon.above(place), 0.0);
+        goTo(place, normalize(c.place - place));
+        flight.pitch = -0.20f;
+        flight.speed = 110;
+        chase.snap(flight);
+        sunlight = world->moon.sunlightAt(place);
+        landed = nullptr;
+    }
+    void streamColony() { // Makes the buildings of a colony solid when the ship comes near.
+        const Vec3d at = world->physics.ship();
+        if (solidColony && length(solidColony->place - at) > 14000) { world->physics.remove(colonyBody); solidColony = nullptr; }
+        const Colony* c = world->moon.nearest(at);
+        if (solidColony || !c || length(c->place - at) > 9000) return;
+        std::vector<PhysicsWorld::Block> blocks;
+        for (const LunarBuilder::Solid& s : moonRenderer.solids(*c)) blocks.push_back({s.at, s.half});
+        colonyBody = world->physics.addBuilding(c->place, c->frame, blocks);
+        solidColony = c;
+    }
     void newWorld() { // A different one every time.
         const double began = GetTime();
         const uint32_t seed = worldSeed = randomSeed();
         seaLife.clear();
         cities.clear();
         visited = nullptr;
+        passed = nullptr;
         drawnWorld = nullptr;
+        solidColony = landed = nullptr;
+        moonRenderer.show(nullptr);
         world.reset(); // First free the old world: two of them may not fit in graphics memory.
         world = std::make_unique<World>(seed);
+        moonRenderer.show(&world->moon);
         if (!std::exchange(warm, true)) warmUpEverywhere();
         restart();
         warmUp(4);
@@ -209,12 +253,13 @@ private:
             const double before = GetTime();
             draw(0);
             glFinish();
+            closing = closing || WindowShouldClose(); // raylib forgets this with the next frame.
             quick = GetTime() - before < 0.06 ? quick + 1 : 0;
         }
         covered = false;
         for (float ms; timer.gpuTime(ms);) {} // These frames say nothing about the speed of the game.
     }
-    // The sea, the night and space each use other shaders, or use them in another way.
+    // The sea, the night, space and the moon each use other shaders, or use them in another way.
     void warmUpEverywhere() {
         const TerrainSystem& terrain = world->terrain;
         const Vec3d heading = world->start.heading;
@@ -222,12 +267,18 @@ private:
         for (int i = 0; i < 3000 && terrain.roughFloorAt(sea) > -60; ++i) sea = normalize(sea + heading * 0.002);
         std::vector<Vec3d> places{sea * (PLANET_RADIUS - 25), sea * (PLANET_RADIUS + 60), sea * (PLANET_RADIUS + ORBIT_HEIGHT)};
         for (const City& c : terrain.cities().all()) if (dot(c.up, SUN_DIRECTION) < -0.2 && c.radius > 1500) { places.push_back(c.place(0, 0, c.highest + 80)); break; }
-        for (const Vec3d& place : places) {
-            goTo(place, northAt(place));
-            flight.pitch = -0.4f;
+        const auto look = [&](Vec3d place, Vec3d way, float pitch) {
+            goTo(place, way);
+            flight.pitch = pitch;
             chase.snap(flight);
             warmUp(4);
-        }
+        };
+        for (const Vec3d& place : places) look(place, northAt(place), -0.4f);
+        for (const Reaper& r : std::vector<Reaper>(world->reapers.all())) if (r.breed != Breed::Interceptor) look(r.at({0, 14, -190}), r.frame.toPlanet(r.forward()), -0.05f);
+        const Satellite station = world->satellites.all()[size_t(Craft::Horizon)];
+        look(station.at({0, 30, -70}), station.frame.toPlanet(station.axes().z), -0.3f);
+        const Colony& base = world->moon.colonies.front();
+        look(base.at({0, 60, 150}), base.frame.z * -1, -0.3f);
     }
     void restart() { goTo(world->start.position, world->start.heading); sunlight = world->terrain.sunlightAt(world->start.position); }
 
@@ -237,10 +288,18 @@ private:
         if (IsKeyPressed(KEY_V)) fromBridge = !fromBridge;
         if (IsKeyPressed(KEY_R)) restart();
         if (IsKeyPressed(KEY_T)) {
-            goTo(normalize(world->physics.ship()) * (PLANET_RADIUS + ORBIT_HEIGHT), flight.frame.toPlanet({-std::sin(flight.yaw), 0, std::cos(flight.yaw)}));
+            const bool back = nearMoon(world->physics.ship());
+            goTo(normalize(back ? world->start.position : world->physics.ship()) * (PLANET_RADIUS + ORBIT_HEIGHT), back ? world->start.heading : flight.frame.toPlanet({-std::sin(flight.yaw), 0, std::cos(flight.yaw)}));
             flight.pitch = -0.62f;
-            flight.speed = 900;
+            flight.speed = 220;
+            world->reapers.meet(world->physics, world->physics.ship(), flight.frame.toPlanet(flight.forward()));
+            world->satellites.meet(world->physics, world->physics.ship(), flight.frame.toPlanet(flight.forward()));
             chase.snap(flight);
+        }
+        if (IsKeyPressed(KEY_M)) { // To the moon, and from there to the next colony.
+            const std::vector<Colony>& all = world->moon.colonies;
+            const Colony* near = world->moon.nearest(world->physics.ship());
+            goToMoon(near ? all[size_t(near - all.data() + 1) % all.size()] : all.front());
         }
         if (IsKeyPressed(KEY_TAB) && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT)) { // Alt+Tab only switches windows.
             loadingScreen();
@@ -261,15 +320,19 @@ private:
         if (underWater) flight.drag(dt);
         const Vector3 wanted = flight.velocity({pair(KEY_E, KEY_Q), pair(KEY_SPACE, KEY_C), pair(KEY_W, KEY_S)}, boosted, underWater);
         shipSpeed = Vector3Length(wanted);
+        const float cruise = float(FlightController::cruise(physics.ship())); // Far out, the same speed carries it further.
+        const Vec3d course = flight.frame.toPlanet(wanted) * cruise;
+        streamColony();
 
         timer.mark("steering");
-        physics.stream(flight.frame.toPlanet(wanted));
+        physics.stream(course);
         physics.streamCity(world->terrain.cities().near(physics.ship(), 2500 + shipSpeed), flight.frame.toPlanet(wanted));
         timer.mark("new ground");
         for (accumulator = std::min(accumulator + dt, 0.2); accumulator >= PhysicsWorld::STEP; accumulator -= PhysicsWorld::STEP) {
             world->reapers.step(physics, physics.ship(), float(PhysicsWorld::STEP));
-            physics.step(flight.frame.toPlanet(wanted));
-            flight.frame.moveTo(physics.ship());
+            world->satellites.step(physics, physics.ship(), float(PhysicsWorld::STEP));
+            physics.step(course);
+            flight.level(physics.ship(), float(PhysicsWorld::STEP));
         }
         timer.mark("physics");
         shake = std::max(shake, 0.55f * water.update(world->terrain, physics.ship(), flight.frame.toPlanet(wanted), flight.frame.toPlanet(flight.forward()), dt));
@@ -298,6 +361,28 @@ private:
             world->objects.burst({Thing::Enemy, Thing::Crate, place, {}, 200}, 1);
             if (away < 600) shake = std::max(shake, float(0.5 * (1 - away / 600)));
         }
+        for (const ReaperPack::Plunge& p : world->reapers.takePlunges())
+            if (length(p.place - world->physics.ship()) < 6000) water.splash(p.place, p.velocity, p.strength);
+        for (const Satellite& s : world->satellites.all()) {
+            const double away = length(s.place - world->physics.ship());
+            if (&s == passed && away > s.radius() * 4 + 2000) passed = nullptr;
+            if (&s == passed || away > s.radius() + 260) continue;
+            passed = &s;
+            hud.say(s.name(), {150, 240, 255, 255});
+        }
+        const Vec3d here = world->physics.ship();
+        if (const Colony* c = world->moon.nearest(here); !c) landed = nullptr;
+        else if (c != landed && length(c->place - here) < 2600) {
+            landed = c;
+            hud.say("WELCOME TO " + c->name, {255, 226, 160, 255});
+        }
+        // Low over the moon, the engines blow the dust away.
+        untilDust -= dt;
+        if (const double above = heightOverMoon(here) < 5000 ? world->moon.above(here) : 1e9; above < 75 && untilDust <= 0) {
+            untilDust = 0.018f;
+            const Vec3d up = upFrom(here);
+            world->objects.blow(here - up * above, flight.frame.z, float(1 - above / 80) * std::min(0.35f + shipSpeed / 400, 1.0f));
+        }
         if (const City* city = world->terrain.cities().near(world->physics.ship(), 0); city && city != visited && altitudeOf(world->physics.ship()) < 3000) {
             visited = city;
             hud.say("WELCOME TO " + city->name, {255, 226, 160, 255});
@@ -311,12 +396,18 @@ private:
         const double between = accumulator / PhysicsWorld::STEP;
         const Vec3d place = world->physics.shipBetween(between);
         const LocalFrame frame = LocalFrame(flight.frame);
+        const Moon& moon = world->moon;
         const double altitude = altitudeOf(place);
+        const bool onMoon = heightOverMoon(place) < 15000;
         const Vector3 nose = flight.forward(), top = flight.up();
         const ShipAxes axes{Vector3CrossProduct(nose, top), top, nose};
 
         // The camera works in metres relative to the ship.
-        Camera3D camera = chase.update(flight, {0, 0, 0}, shipSpeed, dt, [&](float x, float z) { return float(terrain.floorAt(place + frame.x * x + frame.z * z) - altitude); });
+        Camera3D camera = chase.update(flight, {0, 0, 0}, shipSpeed, dt, [&](float x, float z) {
+            const Vec3d p = place + frame.x * x + frame.z * z;
+            if (onMoon) return float(moon.heightAt(p) - length(place - MOON_PLACE));
+            return altitude > 30000 ? -30000.0f : float(terrain.floorAt(p) - altitude);
+        });
         if (fromBridge) { // On the roof of the bridge, looking over the nose.
             camera.position = Vector3Add(Vector3Scale(nose, 8.0f), Vector3Scale(top, 6.2f));
             camera.target = Vector3Add(camera.position, nose);
@@ -334,7 +425,7 @@ private:
         if (altitude < -4) camera.position.y = std::min(camera.position.y, Lerp(16.0f, -2.2f, std::clamp(float(-4 - altitude) / 9, 0.0f, 1.0f)) - float(altitude));
         // Waves break over a camera that is right on the surface, so it always stays a little above or below.
         if (const double height = altitude + camera.position.y; std::fabs(height) < 2.2 && terrain.floorAt(place + frame.toPlanet(camera.position)) < -4) camera.position.y += float((height < 0 ? -2.2 : 2.2) - height);
-        sunlight += (terrain.sunlightAt(place) - sunlight) * (1 - std::exp(-6 * dt));
+        sunlight += ((nearMoon(place) ? moon.sunlightAt(place) : terrain.sunlightAt(place)) - sunlight) * (1 - std::exp(-6 * dt));
         thrust += (std::sqrt(std::clamp(shipSpeed / FlightController::MAX_SPEED, 0.0f, 1.0f)) - thrust) * (1 - std::exp(-3 * dt));
 
         const Vec3d eye = place + frame.toPlanet(camera.position);
@@ -343,17 +434,24 @@ private:
         SceneView view = SceneView::make(eye, frame, camera, GetRenderWidth(), GetRenderHeight(), sharpness.scale(), float(std::fmod(GetTime(), 3600.0)));
         const Vector3 at = view.relative(place);
         const std::vector<Reaper> reapers = world->reapers.between(between);
+        const std::vector<Satellite> satellites = world->satellites.between(between);
         std::vector<Vector4> shadows = world->objects.shadows(world->physics, view, between);
         for (const Reaper& r : reapers) {
             const Vector3 p = view.relative(r.place);
-            if (Vector3Length(p) < 3000) shadows.insert(shadows.begin(), {p.x, p.y, p.z, 13});
+            if (r.breed == Breed::Interceptor && Vector3Length(p) < 3000) shadows.insert(shadows.begin(), {p.x, p.y, p.z, 13});
         }
+        std::vector<Swimmer> swimmers;
+        for (const Reaper& r : reapers) if (r.breed == Breed::Leviathan) swimmers.push_back(r.swimmer());
+        water.follow(std::move(swimmers), eye, dt);
+        ReaperModel::bendLight(reapers, view);
         ship.castShadow(view, at, axes);
+        satelliteModel.castShadow(satellites, view);
         // The searchlight comes on where the sun does not reach.
         view.lampAt = Vector3Add(at, Vector3Add(Vector3Scale(nose, 17), Vector3Scale(top, -2)));
         view.lampDir = Vector3Normalize(Vector3Subtract(nose, Vector3Scale(top, 0.10f)));
         const float day = std::clamp(float(dot(normalize(place), SUN_DIRECTION)) * 3 + 0.3f, 0.0f, 1.0f);
-        view.lampPower = altitude < 0 ? 6.0f * std::clamp(float(-altitude) / 260 + (1 - day) * 0.8f - 0.10f, 0.0f, 1.0f) : 0.0f;
+        view.lampPower = altitude < 0 ? 6.0f * std::clamp(float(-altitude) / 260 + (1 - day) * 0.8f - 0.10f, 0.0f, 1.0f) : onMoon ? 2.4f * std::clamp(0.6f - 2 * sunlight, 0.0f, 1.0f) * std::clamp(float(2 - heightOverMoon(place) / 3000), 0.0f, 1.0f) : 0.0f;
+        moonRenderer.update(view, frame.toPlanet(Vector3Scale(nose, shipSpeed)), place, GetTime());
         world->weather.update(terrain, eye, dt);
         air.setWeather(world->weather, view, drawnWorld != world.get());
         drawnWorld = world.get();
@@ -365,24 +463,29 @@ private:
         air.begin(view);
         ship.draw(view, air, at, axes, sunlight, thrust, false);
         for (const Reaper& r : reapers) reaperModel.draw(r, view, air);
+        satelliteModel.draw(satellites, view, air);
         world->objects.draw(world->physics, view, air, planet.rockTexture(), between);
         timer.mark("drawing things");
         seaLife.draw(terrain, worldSeed, view, air, place, GetTime());
         cities.draw(terrain, view, air, planet.rockTexture());
         timer.mark("drawing cities");
+        moonRenderer.draw(view, air);
+        timer.mark("drawing the moon");
         planet.draw(terrain, view, air, shadows);
         planet.drawWater(terrain, view, air, water.foam(view));
         timer.mark("drawing ground");
         air.drawSky(view);
         timer.mark("drawing sky");
         cities.drawLights(view, air);
+        moonRenderer.drawGlow(view, air);
         world->objects.drawGlow(world->physics, view, air, between);
+        satelliteModel.drawGlow(satellites, view, air);
         reaperModel.drawGlow(reapers, world->reapers.bolts(), view, air);
         ship.draw(view, air, at, axes, sunlight, thrust, true);
         rain.draw(world->weather, view, air, frame.toPlanet(Vector3Scale(nose, shipSpeed)), dt);
         water.draw(view, air, dt);
         air.finish(view, flash, water.wet());
-        hud.draw({view, flight, world->objects, world->weather, reapers, terrain.cities(), terrain.map(), place, shipSpeed, float(altitude - terrain.floorAt(place)), showHelp, boosted}, dt);
+        hud.draw({view, flight, world->objects, world->weather, reapers, satellites, terrain.cities(), moon, terrain.map(), place, shipSpeed, float(FlightController::cruise(place)), nearMoon(place) ? float(moon.above(place)) : float(altitude - terrain.floorAt(place)), showHelp, boosted}, dt);
         if (covered) drawLoading();
         rlDrawRenderBatchActive();
         timer.endGpu();
@@ -403,7 +506,7 @@ int main() {
     int result = 0;
     try {
         Game game;
-        while (!WindowShouldClose()) game.frame();
+        while (!game.closed() && !WindowShouldClose()) game.frame();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Fatal error: %s\n", error.what());
         result = 1;

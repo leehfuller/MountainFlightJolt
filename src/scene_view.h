@@ -26,6 +26,8 @@ struct SceneView {
 
     Vector3 lampAt{}, lampDir{0, 0, 1}; // The ship's searchlight, for dark water.
     float lampPower = 0;
+    Vector3 lensAt{}, flameFrom{}, flameTo{}; // Where light is bent around the ring of an Eclipse, and the radius of that ring. 0 if there is none. Its engines burn along the line.
+    float lensRadius = 0;
     bool underSea() const { return length(eye) < PLANET_RADIUS; }
 
     static SceneView make(Vec3d eye, const LocalFrame& frame, Camera3D camera, int windowWidth, int windowHeight, float scale, float time) {

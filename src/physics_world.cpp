@@ -192,6 +192,7 @@ struct PhysicsWorld::Inside final : JPH::ContactListener {
     struct Item { JPH::BodyID body; Pose before; Thing thing; float size, buoyancy; }; // It floats if the buoyancy is above 1.
 
     const TerrainSystem& terrain;
+    const MoonShape& moon;
     BroadLayers broadLayers;
     PairFilter pairFilter;
     BroadFilter broadFilter;
@@ -219,7 +220,7 @@ struct PhysicsWorld::Inside final : JPH::ContactListener {
     std::thread worker;
     std::vector<Impact> impacts;
 
-    explicit Inside(const TerrainSystem& t) : terrain(t) {}
+    Inside(const TerrainSystem& t, const MoonShape& m) : terrain(t), moon(m) {}
 
     JPH::BodyInterface& bodies() { return system.GetBodyInterface(); }
     const JPH::BodyInterface& bodies() const { return system.GetBodyInterface(); }
@@ -275,6 +276,35 @@ struct PhysicsWorld::Inside final : JPH::ContactListener {
         }
     }
 
+    // Looks along the way of the last step for the place where the ship would go into the ground, and lifts it out again.
+    void landOnMoon(Vec3d from, Vec3d velocity) {
+        const Vec3d to = global(bodies().GetPosition(ship)), way = to - from;
+        if (std::min(heightOverMoon(from), heightOverMoon(to)) > 4800) return;
+        const auto above = [&](Vec3d p) { const Vec3d q = p - MOON_PLACE; const double r = length(q); return r - MOON_RADIUS - moon.heightAt(q * (1 / r)); };
+        const int parts = std::clamp(int(length(way) / 12) + 1, 1, 12);
+        for (int i = 1; i <= parts; ++i) {
+            const Vec3d p = from + way * (double(i) / parts);
+            if (above(p) > SHIP_RADIUS * 3) continue;
+            // The slope, from three more places, tells how far away the ground really is.
+            const Vec3d up = normalize(p - MOON_PLACE);
+            const LocalFrame f = LocalFrame::at(up, Vec3d{0.3, 1, 0.2});
+            constexpr double E = 5;
+            const double h = above(p), sx = (above(p - f.x * E) - above(p + f.x * E)) / (2 * E), sz = (above(p - f.z * E) - above(p + f.z * E)) / (2 * E);
+            const Vec3d n = normalize(f.y - f.x * sx - f.z * sz);
+            const double gap = std::min(h * dot(n, f.y), h) - SHIP_RADIUS;
+            if (gap > 0) continue;
+            const Vec3d rest = to - p, along = rest - n * std::min(dot(rest, n), 0.0); // It slides on for the rest of the step.
+            Vec3d out = p + n * -gap + along;
+            if (const double low = above(out); low < SHIP_RADIUS * 0.9) out = out + normalize(out - MOON_PLACE) * (SHIP_RADIUS * 0.9 - low);
+            bodies().SetPosition(ship, local(out), JPH::EActivation::Activate);
+            const double speed = -dot(velocity, n);
+            if (speed < 3) return;
+            const std::lock_guard lock(impactLock);
+            if (impacts.size() < 64) impacts.push_back({Thing::Ship, Thing::Ground, p - n * double(SHIP_RADIUS), toFloat(n), float(speed)});
+            return;
+        }
+    }
+
     void OnContactAdded(const JPH::Body& a, const JPH::Body& b, const JPH::ContactManifold& contact, JPH::ContactSettings&) override {
         const JPH::RVec3 at = contact.GetWorldSpaceContactPointOn1(0);
         const float speed = (a.GetPointVelocity(at) - b.GetPointVelocity(at)).Dot(contact.mWorldSpaceNormal);
@@ -285,9 +315,9 @@ struct PhysicsWorld::Inside final : JPH::ContactListener {
     }
 };
 
-PhysicsWorld::PhysicsWorld(const TerrainSystem& terrain) {
+PhysicsWorld::PhysicsWorld(const TerrainSystem& terrain, const MoonShape& moon) {
     setUpJolt();
-    in = std::make_unique<Inside>(terrain);
+    in = std::make_unique<Inside>(terrain, moon);
     in->system.Init(4096, 0, 4096, 4096, in->broadLayers, in->broadFilter, in->pairFilter);
     // Sweep the ship at every flight speed. By default Jolt only does so above 450 m/s for this size, and since the
     // controls push into the ground on every step, slower flight could be forced through it.
@@ -298,7 +328,7 @@ PhysicsWorld::PhysicsWorld(const TerrainSystem& terrain) {
     in->origin = {0, PLANET_RADIUS, 0};
     in->shipBefore = in->origin;
     JPH::BodyCreationSettings ship(new JPH::SphereShape(SHIP_RADIUS), JPH::RVec3::sZero(), JPH::Quat::sIdentity(), JPH::EMotionType::Dynamic, Layers::MOVING);
-    ship.mMaxLinearVelocity = FlightController::MAX_SPEED * 1.01f; // Jolt stops at 500 m/s by default.
+    ship.mMaxLinearVelocity = FlightController::MAX_SPEED * FlightController::CRUISE * 1.01f; // Jolt stops at 500 m/s by default.
     ship.mGravityFactor = 0;
     ship.mMotionQuality = JPH::EMotionQuality::LinearCast;
     ship.mLinearDamping = ship.mAngularDamping = 0;
@@ -408,7 +438,7 @@ void PhysicsWorld::step(Vec3d velocity) {
     in->shiftOrigin();
     const Vec3d at = ship();
     in->shipBefore = at;
-    const JPH::Vec3 gravity = jolt(toFloat(normalize(at) * -GRAVITY));
+    const JPH::Vec3 gravity = jolt(toFloat(upFrom(at) * -GRAVITY));
     for (auto& [id, item] : in->items) {
         item.before = in->poseOf(item.body);
         if (item.buoyancy <= 0 || altitudeOf(item.before.place) > item.size * 2 || !in->bodies().IsActive(item.body)) continue;
@@ -418,6 +448,7 @@ void PhysicsWorld::step(Vec3d velocity) {
     in->system.SetGravity(gravity);
     in->bodies().SetLinearVelocity(in->ship, jolt(toFloat(velocity)));
     in->system.Update(float(STEP), 1, &in->allocator, &in->jobs);
+    if (nearMoon(at)) { in->landOnMoon(at, velocity); return; }
     // A safety net: in a narrow gap, or where the ground has not arrived yet, the ship can end up below it. Put it back.
     const Vec3d now = ship();
     const double surface = in->terrain.floorAt(now);
@@ -457,6 +488,23 @@ int PhysicsWorld::add(Thing thing, const Pose& pose, float size, int variant) {
     if (body.IsInvalid()) return 0;
     const bool cargo = thing == Thing::Crate || thing == Thing::Barrel;
     in->items[in->nextItem] = {body, pose, thing, size, still || enemy ? 0.0f : thing == Thing::Pod ? 2.0f : cargo && variant == 0 ? 1.5f : cargo ? 0.6f : 0.4f};
+    return in->nextItem++;
+}
+
+int PhysicsWorld::addBuilding(Vec3d place, const LocalFrame& f, const std::vector<Block>& blocks) {
+    JPH::StaticCompoundShapeSettings all;
+    all.SetEmbedded();
+    for (const Block& b : blocks) all.AddShape(jolt(b.at), JPH::Quat::sIdentity(), new JPH::BoxShapeSettings(jolt(b.half), 0.05f));
+    const JPH::ShapeSettings::ShapeResult result = all.Create();
+    if (result.HasError()) { TraceLog(LOG_WARNING, "PHYSICS: No shape for a building: %s", result.GetError().c_str()); return 0; }
+    const JPH::Mat44 turn(JPH::Vec4(jolt(toFloat(f.x)), 0), JPH::Vec4(jolt(toFloat(f.y)), 0), JPH::Vec4(jolt(toFloat(f.z)), 0), JPH::Vec4(0, 0, 0, 1));
+    const JPH::Quat way = turn.GetQuaternion().Normalized();
+    JPH::BodyCreationSettings settings(result.Get(), in->local(place), way, JPH::EMotionType::Static, Layers::STILL);
+    settings.mUserData = JPH::uint64(Thing::Building);
+    settings.mFriction = 0.5f;
+    const JPH::BodyID body = in->bodies().CreateAndAddBody(settings, JPH::EActivation::DontActivate);
+    if (body.IsInvalid()) return 0;
+    in->items[in->nextItem] = {body, {place, {way.GetX(), way.GetY(), way.GetZ(), way.GetW()}}, Thing::Building, 1, 0};
     return in->nextItem++;
 }
 

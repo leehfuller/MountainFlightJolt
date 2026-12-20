@@ -90,3 +90,12 @@ inline Vec3d northAt(Vec3d position) {
     return length(north) < 1e-6 ? Vec3d{0, 0, 1} : normalize(north);
 }
 inline double altitudeOf(Vec3d position) { return length(position) - PLANET_RADIUS; }
+
+// The moon hangs still above the planet. Its middle is far enough away to look about six degrees wide.
+constexpr double MOON_RADIUS = 45000, MOON_REACH = 60000; // Within MOON_REACH of its ground, down is towards the moon.
+inline const Vec3d MOON_PLACE = normalize({-0.35, 0.42, 0.84}) * 880000;
+inline double heightOverMoon(Vec3d position) { return length(position - MOON_PLACE) - MOON_RADIUS; } // Above its mean radius.
+inline bool nearMoon(Vec3d position) { return heightOverMoon(position) < MOON_REACH; }
+// The middle of whatever is below a place, the planet or the moon.
+inline Vec3d middleBelow(Vec3d position) { return nearMoon(position) ? MOON_PLACE : Vec3d{}; }
+inline Vec3d upFrom(Vec3d position) { return normalize(position - middleBelow(position)); }

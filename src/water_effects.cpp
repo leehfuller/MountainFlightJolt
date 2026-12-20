@@ -1,8 +1,11 @@
 #include "water_effects.h"
 #include "sky_shaders.h"
 
+#include <algorithm>
+#include <utility>
+
 namespace {
-constexpr size_t MOST_BURSTS = 170, MOST_FOAM = 40;
+constexpr size_t MOST_BURSTS = 330, MOST_FOAM = 40;
 constexpr double SPECK_BOX = 90; // Specks fill a cube of this size around the viewer, again and again.
 constexpr int SPECKS = 3200;
 constexpr double SHIP_REACH = 13; // About half the height of the ship.
@@ -14,7 +17,7 @@ uniform vec3 start, carry;    // Where it all began, relative to the camera, and
 uniform mat3 level;           // Level axes at that place. The second one points up.
 uniform float startHeight;    // Above the sea.
 uniform float age, life, strength, seed;
-uniform int kind;             // 0 a splash, 1 spray, 2 bubbles.
+uniform int kind;             // 0 a splash, 1 spray, 2 bubbles, 3 water thrown aside by a hull.
 out vec2 at;
 out vec3 worldPos;
 flat out vec4 look;           // Opacity, how soft, random value, kind.
@@ -45,6 +48,13 @@ void main() {
         v = push * (0.35 + 0.45 * r.y) + out_ * 7.0 * r.z * strength + vec3(0.0, (2.0 + 15.0 * q.x) * strength, 0.0);
         p = out_ * 9.0 * q.y; p.y += startHeight > 2.0 ? (q.z - 0.5) * 10.0 : 0.0; size = mix(0.14, 1.2, q.y * q.y * q.y) * (0.5 + 0.5 * strength); alpha = 0.60;
         if (q.z > 0.85) { soft = 1.0; size *= 3.5; alpha = 0.16; }
+    } else if (kind == 3) {
+        vec3 way = normalize(vec3(push.x, 0.0, push.z) + vec3(1e-4, 0.0, 0.0)), aside = vec3(way.z, 0.0, -way.x) * (r.x < 0.5 ? -1.0 : 1.0);
+        vec3 outwards = vec3(way.z, 0.0, -way.x) * (seed < 1.0 ? -1.0 : 1.0); // The hull behind its tip bends that way.
+        float back = r.y * r.y; t -= 0.1 * r.z;
+        v = push * (0.30 + 0.35 * q.z) + aside * mix(3.0, 12.0, r.z) * strength + vec3(0.0, mix(4.0, 19.0, q.x * q.x) * strength * (1.0 - 0.5 * back), 0.0);
+        p = -way * 44.0 * back + outwards * 12.0 * back * (2.0 - back) + aside * (0.6 + 7.0 * sqrt(back)) + push * 0.1 * r.z; size = mix(0.16, 1.5, q.y * q.y * q.y) * (0.6 + 0.5 * strength); alpha = 0.85;
+        if (fract(q.z * 9.1) > 0.86) { soft = 1.0; size = (1.6 + 3.0 * q.y) * (0.6 + 0.6 * t); alpha = 0.20 * smoothstep(2.2, 0.3, t); }
     } else {
         float rise = 2.5 + 5.0 * r.y, slow = (1.0 - exp(-2.2 * t)) / 2.2;
         v = push * 0.30 * exp(-2.2 * t) + vec3(0.0, rise, 0.0);
@@ -64,7 +74,7 @@ void main() {
     at = corner; worldPos = centre + side * corner.x * size + up * corner.y * (size + length(along));
     lightAt(radiusAt(centre), dot(upAt(centre), sunDir)); underClouds(centre);
     light = skyTint * 0.95 + sunTint * (0.36 + 0.5 * pow(max(dot(eye, sunDir), 0.0), 6.0));
-    look = vec4(alpha * smoothstep(1.5, 8.0, length(centre)), soft, r.x, float(kind));
+    look = vec4(alpha * smoothstep(1.5, 8.0, length(centre)), soft, r.x, kind == 2 ? 2.0 : 0.0);
     gl_Position = project(worldPos);
 }
 )";
@@ -126,14 +136,14 @@ WaterEffects::WaterEffects() : drops(DROP_VERTEX_SHADER, DROP_FRAGMENT_SHADER, "
 WaterEffects::~WaterEffects() = default;
 
 void WaterEffects::clear() {
-    bursts.clear(); foams.clear();
+    bursts.clear(); foams.clear(); swimmers.clear();
     known = cameraWasUnder = false;
     wetness = dripping = waiting = 0;
 }
 
 void WaterEffects::add(Kind kind, Vec3d place, Vec3d velocity, float strength, int count) {
     if (bursts.size() >= MOST_BURSTS) bursts.erase(bursts.begin());
-    const float life = kind == Kind::Splash ? 8.5f * std::max(std::sqrt(strength), 0.6f) : kind == Kind::Spray ? 3.2f : 4.0f + 3.0f * strength;
+    const float life = kind == Kind::Splash ? 8.5f * std::max(std::sqrt(strength), 0.6f) : kind == Kind::Spray ? 3.2f : kind == Kind::Bow ? 2.6f : 4.0f + 3.0f * strength;
     bursts.push_back({kind, place, velocity, 0, life, strength, count, std::uniform_real_distribution<float>(0, 1)(random)});
 }
 
@@ -183,8 +193,36 @@ float WaterEffects::update(const TerrainSystem& terrain, Vec3d ship, Vec3d veloc
     return std::min(hit, 1.0f);
 }
 
+void WaterEffects::follow(std::vector<Swimmer> all, Vec3d viewer, float dt) {
+    swimmers = std::move(all);
+    std::sort(swimmers.begin(), swimmers.end(), [&](const Swimmer& a, const Swimmer& b) { return length(a.middle - viewer) < length(b.middle - viewer); });
+    if ((churning -= dt) > 0 || swimmers.empty() || dt <= 0 || length(swimmers[0].middle - viewer) > 4000) return;
+    churning = 0.1f;
+    const Swimmer& s = swimmers[0];
+    const float fast = std::clamp(float(length(s.velocity)) / 100, 0.15f, 1.2f);
+    const auto onWater = [](Vec3d p) { return normalize(p) * PLANET_RADIUS; };
+    std::uniform_real_distribution<double> part(0, 1);
+    for (int i = 0; i < 2; ++i) {
+        if (altitudeOf(s.middle) > -6) {
+            add(Kind::Bow, onWater(s.bows[i]), s.velocity, 0.55f + 0.55f * fast, int(130 + 200 * fast));
+            bursts.back().seed += float(i); // Tells the shader which hull it is.
+            add(Kind::Spray, onWater(s.jets[i]), s.velocity * 0.35, 0.60f + 0.60f * fast, int(70 + 100 * fast));
+        } else {
+            add(Kind::Bubbles, s.jets[i], s.velocity * -0.2, 0.40f, int(30 + 60 * fast));
+            if (part(random) < 0.4) add(Kind::Bubbles, s.shoulders[i], s.velocity * 0.3, 0.30f, 20);
+        }
+    }
+}
+
 FoamSpots WaterEffects::foam(const SceneView& view) const {
     FoamSpots spots;
+    for (const Swimmer& s : swimmers) {
+        const Vector3 p = view.relative(s.middle), f = view.frame.toLocal(s.forward);
+        const float strength = std::clamp(float(altitudeOf(s.middle) + 11) / 9, 0.0f, 1.0f) * std::clamp(float(length(s.velocity)) / 45, 0.3f, 1.0f);
+        if (Vector3Length(p) > 6000 || strength <= 0) continue;
+        spots.wakeAt.push_back({p.x, p.y, p.z, strength});
+        spots.wakeWay.push_back({f.x, f.y, f.z, s.curve});
+    }
     for (const Foam& f : foams) {
         const Vector3 p = view.relative(f.place);
         if (Vector3Length(p) > 4000) continue;
@@ -220,7 +258,7 @@ void WaterEffects::draw(const SceneView& view, const AtmosphereRenderer& air, fl
     bool ready = false;
     for (const Burst& b : bursts) {
         const Vector3 start = view.relative(b.place);
-        if (Vector3Length(start) > 6000 || (under && b.kind == Kind::Spray) || (!under && b.kind == Kind::Bubbles)) continue;
+        if (Vector3Length(start) > 6000 || (under && (b.kind == Kind::Spray || b.kind == Kind::Bow)) || (!under && b.kind == Kind::Bubbles)) continue;
         if (!ready) { air.apply(drops, view); glBindVertexArray(empty); ready = true; }
         const LocalFrame level = LocalFrame::at(b.place, northAt(b.place));
         drops.set("start", start);

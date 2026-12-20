@@ -46,7 +46,7 @@ if(MSVC)
   set(CMAKE_C_FLAGS_DEBUG "${APP_DEBUG_FLAGS}")
   set(CMAKE_CXX_FLAGS_DEBUG "${APP_DEBUG_FLAGS}")
   # The same for the parts of the game that work through whole tiles of ground or build models.
-  set_source_files_properties(src/terrain_system.cpp src/planet_renderer.cpp src/physics_world.cpp src/ship.cpp src/reaper.cpp src/world_objects.cpp
+  set_source_files_properties(src/terrain_system.cpp src/planet_renderer.cpp src/physics_world.cpp src/ship.cpp src/reaper.cpp src/satellites.cpp src/moon.cpp src/moon_renderer.cpp src/world_objects.cpp
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:/O2>")
 endif()
 
@@ -63,10 +63,12 @@ add_executable(MountainFlight
   src/physics_world.cpp src/physics_world.h
   src/world_objects.cpp src/world_objects.h src/props.h
   src/ship.cpp src/ship.h src/ship_builder.h src/ship_shaders.h
-  src/reaper.cpp src/reaper.h src/reaper_builder.h src/parallel.h)
+  src/reaper.cpp src/reaper.h src/bio_builder.h src/reaper_builder.h src/leviathan_builder.h src/eclipse_builder.h src/satellites.cpp src/satellites.h src/orbital_builder.h src/industrial_builder.h src/parallel.h
+  src/moon.cpp src/moon.h src/moon_renderer.cpp src/moon_renderer.h src/moon_shaders.h src/colony.cpp src/colony.h src/lunar_builder.h
+  src/machine_builder.h src/machine_shaders.h src/placing.h)
 target_link_libraries(MountainFlight PRIVATE raylib Jolt)
 target_include_directories(MountainFlight PRIVATE ${joltphysics_SOURCE_DIR} ${raylib_SOURCE_DIR}/src)
-# The ship and the Reaper load their pictures from an assets folder next to the program.
+# The ship and the Reapers load their pictures from an assets folder next to the program.
 add_custom_command(TARGET MountainFlight POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/assets" "$<TARGET_FILE_DIR:MountainFlight>/assets")
 if(MSVC)

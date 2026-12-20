@@ -13,6 +13,7 @@ class FlightController {
 public:
     static constexpr float START_SPEED = 120.0f;  // m/s
     static constexpr float MAX_SPEED = 6000.0f; // Also the limit of the physics body.
+    static constexpr float CRUISE = 10.0f;      // Far from everything, the ship flies up to this many times faster.
     static constexpr float WATER_SPEED = 420.0f; // The sea slows the ship down to this.
     static constexpr float ACCELERATION = 220.0f; // m/s per second while a mouse button is held...
     static constexpr float ACCELERATION_GAIN = 0.7f; // ...plus this share of the current speed, so high speeds come quickly.
@@ -52,8 +53,32 @@ public:
     LocalFrame frame;
     void start(Vec3d position, Vec3d heading) {
         *this = {};
-        frame = LocalFrame::at(position, heading);
+        frame = LocalFrame::at(upFrom(position), heading);
         yaw = 0;
+    }
+    // How many times faster the ship flies here than its speed says. It is 1 near the planet and the moon, so it slows down by itself.
+    static double cruise(Vec3d place) {
+        const double away = std::min(altitudeOf(place), heightOverMoon(place));
+        return std::clamp(1 + (away - 100000) * 0.2 / MAX_SPEED, 1.0, double(CRUISE));
+    }
+    // Keeps the axes level as the ship moves. Between the planet and the moon nothing is level, and the axes slowly follow the nose instead,
+    // so that it is never stuck straight up or down. Wherever the axes have to turn, the nose keeps its direction and the wings level out.
+    void level(Vec3d place, float dt) {
+        const bool overMoon = heightOverMoon(place) < 50000, bound = overMoon || altitudeOf(place) < 130000;
+        const Vec3d up = bound ? overMoon ? normalize(place - MOON_PLACE) : normalize(place) : frame.toPlanet(Vector3CrossProduct(levelRight(), forward()));
+        const double off = std::acos(std::clamp(dot(up, frame.y), -1.0, 1.0)), most = (bound ? 0.8 : 0.35) * dt;
+        if (bound && off < 0.02) { frame.moveTo(up); return; }
+        if (off < 1e-4) return;
+        const Vec3d nose = frame.toPlanet(forward());
+        const double part = std::min(most / off, 1.0);
+        Vec3d next = frame.y * (1 - part) + up * part;
+        if (length(next) < 0.1) next = frame.y + frame.x * 0.1;
+        Vec3d ahead = nose - normalize(next) * dot(nose, normalize(next));
+        if (length(ahead) < 1e-3) ahead = frame.z;
+        frame.z = ahead;
+        frame.moveTo(next);
+        yaw = 0;
+        pitch = std::clamp(float(std::asin(std::clamp(dot(nose, frame.y), -1.0, 1.0))), -MAX_PITCH, MAX_PITCH);
     }
     // Speed and direction from the mouse, plus the keyboard thrusters (right, up and forward, -1 to 1), in level axes.
     Vector3 velocity(Vector3 thrusters, bool boosted, bool underWater) const {

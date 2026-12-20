@@ -326,6 +326,21 @@ void AtmosphereRenderer::finish(const SceneView& view, float flash, float wet) c
     const float margin = ahead ? std::clamp(1 + std::min({at.x, at.y, float(view.width) - at.x, float(view.height) - at.y}) / (0.15f * float(view.height)), 0.0f, 1.0f) : 0.0f; // Fades just outside the screen.
     const Vector4 sunAt{at.x, float(view.height) - at.y, 0.0095f / view.tall * float(view.height) / 2, margin * (0.45f + 0.55f * out)};
     present.set("sunAt", &sunAt, 1);
+    Vector4 lens{};
+    float lensDistance = 0;
+    if (Vector2 middle{}; view.lensRadius > 0 && view.onScreen(view.lensAt, middle)) {
+        lensDistance = Vector3DotProduct(view.lensAt, view.forward);
+        lens = {middle.x, float(view.height) - middle.y, view.lensRadius / lensDistance / view.tall * float(view.height) / 2, lensDistance + view.lensRadius * 1.6f};
+        if (lensDistance < view.lensRadius) lens.z = 0;
+    }
+    Vector4 flame{-1e5f, -1e5f, -1e5f, -1e5f};
+    if (Vector2 a{}, b{}; lens.z > 0 && view.onScreen(view.flameFrom, a)) {
+        if (!view.onScreen(view.flameTo, b)) b = a;
+        flame = {a.x, float(view.height) - a.y, b.x, float(view.height) - b.y};
+    }
+    present.set("flame", &flame, 1);
+    present.texture("depthMap", 1, plainDepth);
+    present.set("lens", &lens, 1);
     present.set("flash", flash);
     present.set("wet", wet);
     present.set("time", std::fmod(view.time, 600.0f));

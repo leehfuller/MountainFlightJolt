@@ -113,6 +113,24 @@ void main() {
 )";
 
 // What the ground and the water have in common.
+// Needs `worldPos`, metres relative to the camera.
+#define SHIP_SHADOW_GLSL R"(
+uniform sampler2D shipShadowMap;
+uniform mat4 shipShadow;     // From metres relative to the camera to the ship's shadow map.
+uniform float shipShadowOn;
+// The ship's own shadow. It softens and fades as the ship climbs.
+float shadowOfShip() {
+    if (shipShadowOn <= 0.0) return 1.0;
+    vec3 s = (shipShadow * vec4(worldPos, 1.0)).xyz;
+    if (any(greaterThan(abs(s.xy), vec2(1.0))) || s.z < 0.0) return 1.0; // Outside, or between the ship and the sun.
+    float blur = 0.004 + 0.00009 * s.z, hit = 0.0; // s.z is metres behind the ship.
+    for (int i = 0; i < 16; ++i) {
+        vec2 o = (vec2(i % 4, i / 4) - 1.5 + 0.8 * (hash2(ivec2(gl_FragCoord.xy), uint(i)) - 0.5)) * blur;
+        hit += step(textureLod(shipShadowMap, (s.xy + o) * 0.5 + 0.5, 0.0).r, 0.9999);
+    }
+    return 1.0 - hit / 16.0 * shipShadowOn * (1.0 - smoothstep(150.0, 1100.0, s.z));
+}
+)"
 #define GROUND_GLSL R"(
 in vec3 worldPos;
 in vec3 flatPos;
@@ -130,22 +148,7 @@ uniform int layer;
 uniform vec4 blobs[16];      // Rocks and other things that cast a round shadow: middle and radius.
 uniform int blobCount;
 vec3 sunHere;
-uniform sampler2D shipShadowMap;
-uniform mat4 shipShadow;     // From metres relative to the camera to the ship's shadow map.
-uniform float shipShadowOn;
-// The ship's own shadow. It softens and fades as the ship climbs.
-float shadowOfShip() {
-    if (shipShadowOn <= 0.0) return 1.0;
-    vec3 s = (shipShadow * vec4(worldPos, 1.0)).xyz;
-    if (any(greaterThan(abs(s.xy), vec2(1.0))) || s.z < 0.0) return 1.0; // Outside, or between the ship and the sun.
-    float blur = 0.004 + 0.00009 * s.z, hit = 0.0; // s.z is metres behind the ship.
-    for (int i = 0; i < 16; ++i) {
-        vec2 o = (vec2(i % 4, i / 4) - 1.5 + 0.8 * (hash2(ivec2(gl_FragCoord.xy), uint(i)) - 0.5)) * blur;
-        hit += step(textureLod(shipShadowMap, (s.xy + o) * 0.5 + 0.5, 0.0).r, 0.9999);
-    }
-    return 1.0 - hit / 16.0 * shipShadowOn * (1.0 - smoothstep(150.0, 1100.0, s.z));
-}
-
+)" SHIP_SHADOW_GLSL R"(
 float shadowOfThings() {
     float light = 1.0;
     for (int i = 0; i < blobCount; ++i) {
@@ -183,15 +186,39 @@ vec3 murky(vec3 tint, vec4 region) { return mix(tint, vec3(0.040, 0.062, 0.030),
 uniform vec4 foamAt[40];
 uniform vec4 foamSize[40];
 uniform int foamCount;
-float foam(float pattern) {
-    float most = 0.0;
+// Ships with two hulls that swim in the sea: the middle relative to the camera with how much of it is in the water, and the
+// direction it swims in with how tight its turn is, in 1 / metres.
+uniform vec4 wakeAt[2], wakeWay[2];
+uniform int wakeCount;
+float gillLight = 0.0; // Of their gills on the water. Set by foam().
+float wake(vec3 d, vec4 way) {
+    vec3 side = normalize(cross(way.xyz, camUp)); float s = -dot(d, way.xyz), x = dot(d, side); // s is how far behind the middle.
+    if (s < -75.0 || s > 900.0) return 0.0;
+    if (s > 0.0) x -= 0.5 * way.w * s * s;
+    float out_ = abs(x), hull = s < -5.0 ? 22.5 - 12.5 * pow(clamp((-5.0 - s) / 61.0, 0.0, 1.1), 2.0) : mix(22.5, 16.3, smoothstep(-5.0, 45.0, s)), half_ = 6.0 * pow(clamp((s + 66.0) / 60.0, 0.0, 1.0), 0.7) * smoothstep(66.0, 40.0, s);
+    float beside = abs(out_ - hull) - half_, most = smoothstep(3.6, -1.0, beside) * smoothstep(-70.0, -62.0, s) * smoothstep(70.0, 50.0, s);
+    float after = max(s + 58.0, 0.0), arm = min(abs(out_ - hull - half_ * 0.6 - after * 0.20), s < 20.0 ? abs(hull - out_ - half_ * 0.6 - after * 0.14) : 1e3);
+    most = max(most, 0.72 * smoothstep(1.0, 0.0, arm / (3.0 + after * 0.045)) * exp(-after / 170.0) * step(0.1, after));
+    float behind = max(s - 48.0, 0.0);
+    most = max(most, smoothstep(1.0, 0.0, abs(out_ - 16.3) / (9.0 + behind * 0.065)) * (0.40 * exp(-behind / 330.0) + 0.55 * exp(-behind / 40.0)) * step(0.1, behind));
+    return most;
+}
+float foam(float pattern, float fine) {
+    float most = 0.0, trail = 0.0;
+    for (int i = 0; i < wakeCount; ++i) {
+        vec3 d = worldPos - wakeAt[i].xyz; float away = dot(d, d);
+        if (away > 9e5) continue;
+        trail = max(trail, wake(d, wakeWay[i]) * wakeAt[i].w);
+        gillLight += exp(-away / 1100.0);
+    }
     for (int i = 0; i < foamCount; ++i) {
         float age = foamAt[i].w, size = foamSize[i].x, away = length(worldPos - foamAt[i].xyz), r = size * (0.5 + 1.1 * sqrt(age));
         if (away > r * 2.4) continue;
         float ring = exp(-pow((away - r * 1.5) / (0.16 * r + 1.0), 2.0)) * foamSize[i].y;
         most = max(most, max(ring, smoothstep(r, r * 0.35, away)) * exp(-age * foamSize[i].z));
     }
-    return most < 0.02 ? 0.0 : 0.95 * smoothstep(1.0 - most, 1.25 - most * 0.75, pattern + 0.35);
+    float white = most < 0.02 ? 0.0 : 0.95 * smoothstep(1.0 - most, 1.25 - most * 0.75, pattern + 0.35);
+    return trail < 0.02 ? white : max(white, 0.92 * smoothstep(1.02 - trail, 1.34 - trail * 0.80, fine + 0.22)); // Like lace where it thins out.
 }
 // The sea: what lies on its surface in rgb, and how much that covers in a. `body` is the water below.
 vec4 sea(float depth, float heat, float dist, vec4 surface, vec4 region, out vec3 body) {
@@ -219,7 +246,8 @@ vec4 sea(float depth, float heat, float dist, vec4 surface, vec4 region, out vec
     surf *= 1.0 - 0.9 * smoothstep(0.1, 0.5, region.a); // Lakes and swamps are calm.
     float caps = smoothstep(0.66, 0.80, a.b * 0.5 + b.b * 0.55) * smoothstep(4.0, 20.0, depth) * 0.5;
     float white = clamp(surf * smoothstep(0.30, 0.62, c.b * 0.6 + b.b * 0.5) + caps * c.b, 0.0, 0.9);
-    white = max(white, foam(c.b * 0.6 + b.b * 0.5));
+    white = max(white, foam(c.b * 0.6 + b.b * 0.5, w.b * 0.60 + a.b * 0.25 + c.b * 0.25));
+    top.rgb += vec3(0.004, 0.16, 0.14) * gillLight; top.a = max(top.a, 0.35 * min(gillLight, 1.0));
     top = mix(top, vec4(vec3(0.82, 0.88, 0.90) * (skyTint * 0.85 + sunTint * 0.34 * surface.z), 1.0), white);
 
     // Polar seas freeze into floes.
@@ -570,7 +598,7 @@ void main() {
     vec3 sky = skyTint * mix(vec3(1.97, 1.70, 1.32), vec3(0.55, 0.85, 1.0), clamp(outside.y * 1.6, 0.0, 1.0)) * 1.15
              + sunTint * surface.z * (9.0 * pow(max(dot(outside, sunHere), 0.0), 260.0) + 0.55 * pow(max(dot(outside, sunHere), 0.0), 12.0));
     vec3 mirror = underGlow(normalize(worldPos)) * 1.15 + seaTint * (skyTint * 0.5 + sunTint * 0.5 * surface.z) * smoothstep(0.45, 0.75, texture(waterMap, tiled(m + time * vec2(1.2, -0.7), 900.0)).b);
-    float white = foam(texture(waterMap, tiled(m + time * vec2(-1.2, 1.7), 2048.0)).b * 0.6 + 0.25);
+    float white = foam(texture(waterMap, tiled(m + time * vec2(-1.2, 1.7), 2048.0)).b * 0.6 + 0.25, texture(waterMap, tiled(turned(m.yx - time * vec2(5.0, 2.0)), 23.0)).b * 0.6 + 0.22);
     vec3 color = mix(mix(mirror, sky, window), vec3(0.70, 0.86, 0.92) * (skyTint + sunTint * 0.3), white * 0.8);
     float a = mix(1.0, 0.70, window * (1.0 - white));
     if (climate.r < 0.17) { color = mix(color, vec3(0.20, 0.42, 0.50) * skyTint * 1.6, 0.75); a = 1.0; }

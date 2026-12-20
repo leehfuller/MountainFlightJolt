@@ -2,6 +2,52 @@
 #pragma once
 #include "terrain_shaders.h"
 
+// How old metal, paint and lamps look. Shared by the ship and everything in orbit. `paint` is 1 where a plate has yellow stripes.
+// Needs WORLD_GLSL_COMMON, SCENE_GLSL and a sampler `plates` with the picture of the hull.
+#define INDUSTRIAL_GLSL R"(
+uniform sampler2D plates;
+float grain(vec3 p) {
+    float layer = floor(p.y), f = fract(p.y);
+    float a = wrapNoise(p.xz + layer * vec2(17.3, 9.7), 256, 801u), b = wrapNoise(p.xz + (layer + 1.0) * vec2(17.3, 9.7), 256, 801u);
+    return mix(a, b, f * f * (3.0 - 2.0 * f));
+}
+// Returns the light that it gives off.
+vec3 weathered(int material, vec3 at, vec2 uv, vec4 look, float paint, out vec3 color, out float metal, out float gloss) {
+    float coarse = grain(at * 0.9), fine = grain(at * 5.0), grit = grain(at * 17.0);
+    float worn = coarse * 0.45 + fine * 0.35 + grit * 0.20;
+    vec3 rust = mix(vec3(0.16, 0.050, 0.018), vec3(0.42, 0.135, 0.030), fine);
+    vec3 yellow = vec3(0.60, 0.33, 0.035) * (0.75 + 0.4 * fine), glow = vec3(0.0);
+    metal = 0.25; gloss = 24.0; color = vec3(0.0);
+    if (material == 0) { // Painted armour plates.
+        vec3 plate = pow(texture(plates, uv).rgb, vec3(2.0));
+        color = plate * 1.35 * (0.66 + 0.5 * look.g) * (0.65 + 0.6 * coarse);
+        color = mix(color, yellow * (0.5 + 1.6 * plate.g), paint * smoothstep(0.60, 0.50, worn));
+        float rusty = smoothstep(0.655, 0.73, worn + 0.12 * (1.0 - look.r));
+        color = mix(color, rust, rusty * 0.85);
+        color = mix(color, vec3(0.45), smoothstep(0.72, 0.78, grit * 0.6 + fine * 0.4) * 0.5 * (1.0 - rusty)); // Bare scratches.
+        color *= 0.75 + 0.35 * smoothstep(0.2, 0.6, grain(at * vec3(3.0, 0.35, 3.0)));                         // Streaks of grime.
+        metal = 0.30 * (1.0 - rusty);
+    } else if (material == 1) { // Pipes.
+        color = mix(vec3(0.22, 0.225, 0.24), vec3(0.36, 0.36, 0.37), look.g) * (0.6 + 0.7 * coarse);
+        float rusty = smoothstep(0.60, 0.72, worn);
+        color = mix(color, rust, rusty * 0.8); metal = 0.65 * (1.0 - rusty); gloss = 70.0;
+    } else if (material == 2) { // Dark machinery.
+        color = vec3(0.045, 0.046, 0.050) * (0.6 + 1.2 * look.g) * (0.7 + 0.6 * fine);
+        color = mix(color, rust * 0.7, smoothstep(0.62, 0.74, worn) * 0.6);
+    } else if (material == 3) { // Girders.
+        color = mix(vec3(0.075, 0.075, 0.080), rust * 0.8, smoothstep(0.52, 0.66, worn));
+    } else if (material == 4) { // Rusty joints.
+        color = mix(vec3(0.34, 0.105, 0.028), vec3(0.11, 0.075, 0.060), smoothstep(0.45, 0.65, worn));
+        metal = 0.05;
+    } else if (material == 5) { // Yellow paint.
+        color = mix(yellow * 1.15, rust, smoothstep(0.56, 0.64, worn)); gloss = 40.0;
+    } else if (material == 8) glow = vec3(3.2, 2.7, 1.9);                                           // Lamps.
+    else if (material == 9) glow = vec3(2.8, 0.12, 0.06) * (0.15 + step(0.5, fract(time * 0.8)));   // Beacon.
+    else { color = vec3(0.50, 0.50, 0.48) * (0.8 + 0.3 * fine); gloss = 60.0; }                     // White radome.
+    return glow;
+}
+)"
+
 static const char* const SHIP_VERTEX_SHADER = WORLD_GLSL_COMMON SCENE_GLSL R"(
 in vec3 vertexPosition;
 in vec2 vertexTexCoord;
@@ -26,25 +72,19 @@ void main() {
 }
 )";
 
-static const char* const SHIP_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL FINISH_GLSL R"(
+static const char* const SHIP_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL FINISH_GLSL INDUSTRIAL_GLSL R"(
 in vec3 local;
 in vec3 turnedPos;
 in vec3 normal;
 in vec2 uv;
 in vec4 look;
 uniform vec3 offset;
-uniform sampler2D plates;
 uniform sampler2D shadowMap;
 uniform mat4 shadow;
 uniform float sunlight;
 uniform float thrust;
 out vec4 finalColor;
 
-float grain(vec3 p) {
-    float layer = floor(p.y), f = fract(p.y);
-    float a = wrapNoise(p.xz + layer * vec2(17.3, 9.7), 256, 801u), b = wrapNoise(p.xz + (layer + 1.0) * vec2(17.3, 9.7), 256, 801u);
-    return mix(a, b, f * f * (3.0 - 2.0 * f));
-}
 float selfShadow(vec3 n) {
     vec3 s = (shadow * vec4(turnedPos + n * 0.12, 1.0)).xyz;
     float depth = s.z * 0.5 + 0.5 - 0.0015, lit = 0.0;
@@ -65,18 +105,10 @@ void main() {
         return;
     }
 
-    float coarse = grain(local * 0.9), fine = grain(local * 5.0), grit = grain(local * 17.0);
-    float worn = coarse * 0.45 + fine * 0.35 + grit * 0.20;
-    vec3 rust = mix(vec3(0.16, 0.050, 0.018), vec3(0.42, 0.135, 0.030), fine);
-    vec3 yellow = vec3(0.60, 0.33, 0.035) * (0.75 + 0.4 * fine);
+    float paint = 0.0, metal = 0.25, gloss = 24.0;
     vec3 color = vec3(0.0), glow = vec3(0.0);
-    float metal = 0.25, gloss = 24.0;
-
-    if (material == 0) { // Painted armour plates.
-        vec3 plate = pow(texture(plates, uv).rgb, vec3(2.0));
-        color = plate * 1.35 * (0.66 + 0.5 * look.g) * (0.65 + 0.6 * coarse);
+    if (material == 0) {
         float upwards = abs(normalize(cross(dFdx(local), dFdy(local))).y);
-        float paint = 0.0;
         if (look.b > 0.75) { // Slanted warning stripes on the nose.
             float q = abs(local.x) - 0.75 * (19.0 - local.z);
             paint = max(step(0.35, q) * step(q, 1.25), step(-1.30, q) * step(q, -0.20)) * step(1.0, abs(local.x)) * step(10.6, local.z) * step(0.55, upwards);
@@ -84,38 +116,17 @@ void main() {
             float a = atan(local.y, abs(local.x) - 5.3) / 6.2831853;
             paint = step(fract(a * 5.0 + local.z * 0.42), 0.48) * step(-15.6, local.z) * step(local.z, -13.9);
         }
-        color = mix(color, yellow * (0.5 + 1.6 * plate.g), paint * smoothstep(0.60, 0.50, worn));
-        float rusty = smoothstep(0.655, 0.73, worn + 0.12 * (1.0 - look.r));
-        color = mix(color, rust, rusty * 0.85);
-        color = mix(color, vec3(0.45), smoothstep(0.72, 0.78, grit * 0.6 + fine * 0.4) * 0.5 * (1.0 - rusty)); // Bare scratches.
-        color *= 0.75 + 0.35 * smoothstep(0.2, 0.6, grain(local * vec3(3.0, 0.35, 3.0)));                      // Streaks of grime.
-        metal = 0.30 * (1.0 - rusty);
-    } else if (material == 1) { // Pipes.
-        color = mix(vec3(0.22, 0.225, 0.24), vec3(0.36, 0.36, 0.37), look.g) * (0.6 + 0.7 * coarse);
-        float rusty = smoothstep(0.60, 0.72, worn);
-        color = mix(color, rust, rusty * 0.8); metal = 0.65 * (1.0 - rusty); gloss = 70.0;
-    } else if (material == 2) { // Dark machinery.
-        color = vec3(0.045, 0.046, 0.050) * (0.6 + 1.2 * look.g) * (0.7 + 0.6 * fine);
-        color = mix(color, rust * 0.7, smoothstep(0.62, 0.74, worn) * 0.6);
-    } else if (material == 3) { // Girders.
-        color = mix(vec3(0.075, 0.075, 0.080), rust * 0.8, smoothstep(0.52, 0.66, worn));
-    } else if (material == 4) { // Rusty joints.
-        color = mix(vec3(0.34, 0.105, 0.028), vec3(0.11, 0.075, 0.060), smoothstep(0.45, 0.65, worn));
-        metal = 0.05;
-    } else if (material == 5) { // Yellow paint.
-        color = mix(yellow * 1.15, rust, smoothstep(0.56, 0.64, worn)); gloss = 40.0;
-    } else if (material == 6) { // Bridge windows, lit from inside by screens.
+    }
+    if (material == 6) { // Bridge windows, lit from inside by screens.
         vec2 pane = local.xz * 1.6 + local.y * 2.3;
         float screens = smoothstep(0.50, 0.78, grain(vec3(pane.x * 1.7, floor(local.y * 5.0), pane.y * 1.7)));
-        glow = vec3(0.015, 0.20, 0.19) * (0.5 + 0.8 * coarse) + teal * 0.55 * screens;
+        glow = vec3(0.015, 0.20, 0.19) * (0.5 + 0.8 * grain(local * 0.9)) + teal * 0.55 * screens;
         color = vec3(0.010, 0.030, 0.032); metal = 1.0; gloss = 220.0;
     } else if (material == 7) { // Engine glow.
         float flicker = 0.92 + 0.08 * sin(time * 40.0 + local.x);
         float throat = look.b * smoothstep(2.0, 0.6, length(vec2(abs(local.x) - 5.3, local.y)));
         glow = mix(teal * 0.75, vec3(0.45, 1.6, 1.5), throat) * (0.55 + 1.6 * thrust * throat + 0.45 * thrust) * flicker;
-    } else if (material == 8) glow = vec3(3.2, 2.7, 1.9);                                                   // Lamps.
-    else if (material == 9) glow = vec3(2.8, 0.12, 0.06) * (0.15 + step(0.5, fract(time * 0.8)));           // Beacon.
-    else { color = vec3(0.50, 0.50, 0.48) * (0.8 + 0.3 * fine); gloss = 60.0; }                             // White radome.
+    } else glow = weathered(material, local, uv, look, paint, color, metal, gloss);
 
     float lit = sunlight * selfShadow(n), open = look.r * look.r;
     vec3 middle = normalize(view + sunDir), bounced = reflect(-view, n);

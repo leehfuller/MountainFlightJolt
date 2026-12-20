@@ -288,6 +288,9 @@ void PlanetRenderer::drawWater(const TerrainSystem& terrain, const SceneView& vi
     const int count = int(std::min(foam.at.size(), size_t(40)));
     water.set("foamCount", count);
     if (count) { water.set("foamAt", foam.at.data(), count); water.set("foamSize", foam.size.data(), count); }
+    const int wakes = int(std::min(foam.wakeAt.size(), size_t(2)));
+    water.set("wakeCount", wakes);
+    if (wakes) { water.set("wakeAt", foam.wakeAt.data(), wakes); water.set("wakeWay", foam.wakeWay.data(), wakes); }
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);

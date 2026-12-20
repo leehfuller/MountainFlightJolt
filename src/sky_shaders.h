@@ -299,30 +299,6 @@ vec3 stars(vec3 dir) {
     glow += (vec3(0.16, 0.035, 0.055) * cloudA * wisps + vec3(0.03, 0.075, 0.12) * cloudB * fine) * (1.0 - 0.5 * lane);
     return glow + starField(dir, 170.0, 47u, 210.0, 1.0) + 0.65 * starField(dir, 420.0, 17u, 170.0, 0.10 + 0.90 * band * (1.0 - 0.8 * lane));
 }
-// The moon: a ball with grey seas and craters, lit by the same sun.
-const vec3 MOON = normalize(vec3(-0.35, 0.42, 0.84));
-const float MOON_SIZE = 0.052; // Half of its width, in radians.
-float crater(vec3 n, float cells) { // Height of bowls with raised edges.
-    vec3 q = n * cells; ivec3 cell = ivec3(floor(q)); float height = 0.0;
-    for (int z = -1; z <= 1; ++z) for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
-        ivec3 c = cell + ivec3(x, y, z); uint h = bits(c + int(cells) * 131); if ((h & 3u) == 0u) continue;
-        vec3 at = vec3(c) + 0.2 + 0.6 * vec3(float((h >> 6) & 255u), float((h >> 14) & 255u), float((h >> 22) & 255u)) / 255.0;
-        float size = 0.16 + 0.42 * pow(float((h >> 10) & 255u) / 255.0, 2.0), d = length(q - at) / size;
-        if (d < 1.6) height += size / cells * (d < 1.0 ? 0.75 * d * d - 0.5 : 0.25 * pow((1.6 - d) / 0.6, 2.0));
-    }
-    return height;
-}
-float moonHeight(vec3 n) { return crater(n, 3.0) * 0.8 + crater(n, 8.0) + crater(n, 21.0) + 0.012 * textureLod(cloudNoise, n * 1.7, 0.0).r; }
-vec4 moon(vec3 dir) { // In planet axes. a is how much of the pixel it covers.
-    vec3 off = dir - MOON * dot(dir, MOON); float r = length(off) / MOON_SIZE;
-    if (r > 1.02 || dot(dir, MOON) < 0.0) return vec4(0.0);
-    vec3 n = normalize(off / MOON_SIZE - MOON * sqrt(max(1.0 - r * r, 0.0))), sun = toPlanet * sunDir;
-    vec3 x = normalize(cross(n, vec3(0.1, 0.9, 0.2))), y = cross(n, x); const float E = 0.006; float h = moonHeight(n);
-    vec3 bumped = normalize(n - 1.5 * (x * (moonHeight(n + x * E) - h) + y * (moonHeight(n + y * E) - h)) / E);
-    float seas = smoothstep(0.46, 0.66, textureLod(cloudNoise, n * 0.33 + 0.2, 0.0).r), lit = max(dot(bumped, sun), 0.0) * smoothstep(-0.05, 0.10, dot(n, sun));
-    vec3 color = mix(vec3(0.92, 0.89, 0.84), vec3(0.40, 0.40, 0.43), seas) * (0.80 + 0.35 * textureLod(cloudNoise, n * 2.9, 0.0).r);
-    return vec4(color * (1.25 * lit + vec3(0.006, 0.009, 0.014)), smoothstep(1.005, 0.985, r));
-}
 // A thin shell of air that glows by itself at night, seen edge on.
 vec3 airglow(vec3 dir) {
     float b = dot(camUp, dir), low = camRadius * sqrt(max(1.0 - b * b, 0.0)) - PLANET;
@@ -342,9 +318,9 @@ void main() {
     if (!ground) {
         float toSun = length(dir - sunDir);
         vec3 sun = vec3(26.0, 24.0, 21.0) * smoothstep(0.0115, 0.0095, toSun) + vec3(1.0, 0.85, 0.65) * (0.50 * exp(-toSun * 38.0) + 0.06 * exp(-toSun * 7.0));
-        vec3 far = toPlanet * dir; vec4 disc = moon(far); float dark = exp(-14.0 * dot(air.rgb, vec3(0.3, 0.5, 0.2))) * (1.0 - disc.a);
+        vec3 far = toPlanet * dir; float dark = exp(-14.0 * dot(air.rgb, vec3(0.3, 0.5, 0.2)));
         if (dark > 0.003) sun += stars(far) * dark;
-        color += through * (sun + disc.rgb * disc.a) + airglow(dir);
+        color += through * sun + airglow(dir);
         color += vec3(0.013, 0.021, 0.040) * (0.6 + 0.8 * exp(-4.0 * max(dot(camUp, dir), 0.0))) * smoothstep(0.02, -0.18, dot(camUp, sunDir)) * (1.0 - outInSpace()); // Moonlit air.
     }
     float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); // Hides the steps between 8-bit colours.
@@ -701,7 +677,9 @@ void main() {
 }
 )";
 static const char* const PRESENT_SHADER = R"(#version 330
-uniform sampler2D sceneMap;
+uniform sampler2D sceneMap, depthMap;
+uniform vec4 lens;       // Gravity bends light around a ring: its middle and radius in pixels, and from what distance on.
+uniform vec4 flame;      // Of its engines, from x and y to z and w. That is not behind the ring, so it stays as it is.
 uniform float wet, time; // Water runs down the window after a dive.
 uniform vec2 screen, window; // The size of the scene, and of the window that it is stretched to.
 uniform float flash; // Reddens the edges after an impact.
@@ -736,8 +714,22 @@ vec3 stretched(vec2 p) { // Catmull-Rom, which looks sharper than blending the n
              + textureLod(sceneMap, vec2(a.x, b.y), 0.0).rgb * w0.x * w.y + textureLod(sceneMap, vec2(c.x, b.y), 0.0).rgb * w3.x * w.y;
     return clamp(sum / (w.x * w.y + w.x * w0.y + w.x * w3.y + w0.x * w.y + w3.x * w.y), 0.0, 1.0);
 }
+bool behindLens(vec2 p) { return exp2(texelFetch(depthMap, ivec2(clamp(p, vec2(0.0), screen - 1.0)), 0).r * 20.0) - 1.0 > lens.w; }
+vec2 bent(vec2 p) {
+    vec2 d = p - lens.xy; float r = length(d) / lens.z;
+    if (r > 3.2 || !behindLens(p)) return p;
+    vec2 e = flame.zw - flame.xy; float off = length(p - flame.xy - e * clamp(dot(p - flame.xy, e) / max(dot(e, e), 1.0), 0.0, 1.0)) / lens.z;
+    float pull = 0.26 * r / max(r * r, 0.30) + 0.016 * sin(r * 20.0 - time * 6.0);
+    vec2 to = p - d / max(r, 0.01) * pull * smoothstep(3.2, 1.2, r) * smoothstep(0.5, 1.2, off);
+    if (behindLens(to)) return clamp(to, vec2(0.5), screen - 0.5);
+    float near = 0.0, far = 1.0; // Only as far as it stays behind: what is in front of it must not show twice.
+    for (int i = 1; i <= 10; ++i) { if (!behindLens(mix(p, to, float(i) * 0.1))) { far = float(i) * 0.1; break; } near = float(i) * 0.1; }
+    for (int i = 0; i < 4; ++i) { float middle = (near + far) * 0.5; if (behindLens(mix(p, to, middle))) near = middle; else far = middle; }
+    return clamp(mix(p, to, near * 0.9), vec2(0.5), screen - 0.5);
+}
 void main() {
-    vec2 at = gl_FragCoord.xy * screen / window, s = at / screen * 2.0 - 1.0;
+    vec2 at = gl_FragCoord.xy * screen / window, s = at / screen * 2.0 - 1.0; bool moved = false;
+    if (lens.z > 0.5) { vec2 to = bent(at); moved = to != at; at = to; }
     if (wet > 0.01) {
         vec2 shift = vec2(sin(s.y * 9.0 + time * 5.0) + sin(s.y * 23.0 - time * 7.0 + s.x * 6.0), sin(s.x * 11.0 + s.y * 5.0 + time * 4.0)) * 5.0 * smoothstep(0.55, 1.0, wet);
         for (int k = 0; k < 2; ++k) { // Drops, each in its own cell, slide down and dry up.
@@ -752,7 +744,7 @@ void main() {
     }
     // The picture has finer steps of colour than a screen. A little noise hides the steps.
     float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
-    vec3 picture = screen == window ? texelFetch(sceneMap, ivec2(at), 0).rgb : stretched(at); picture = 1.0 - (1.0 - picture) * (1.0 - min(glare(gl_FragCoord.xy * screen / window), 1.0));
+    vec3 picture = screen == window && !moved ? texelFetch(sceneMap, ivec2(at), 0).rgb : stretched(at); picture = 1.0 - (1.0 - picture) * (1.0 - min(glare(gl_FragCoord.xy * screen / window), 1.0));
     finalColor = vec4(mix(picture, vec3(0.75, 0.06, 0.03), flash * smoothstep(0.5, 1.7, dot(s, s)) * 0.8) + noise / 255.0, 1.0);
 }
 )";

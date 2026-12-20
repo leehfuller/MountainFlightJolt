@@ -1,7 +1,9 @@
 // The instruments: flight data, the mini map of the planet, the map of the surroundings, and marks for what matters.
 #pragma once
 #include "flight_controller.h"
+#include "moon_renderer.h"
 #include "reaper.h"
+#include "satellites.h"
 #include "rlgl.h"
 #include "weather.h"
 #include "world_objects.h"
@@ -16,10 +18,12 @@ public:
         const WorldObjects& objects;
         const WeatherSystem& weather;
         const std::vector<Reaper>& reapers;
+        const std::vector<Satellite>& satellites;
         const Cities& cities;
+        const Moon& moon;
         Texture2D map;
         Vec3d ship;
-        float shipSpeed, floor; // `floor` is how far below the ship the ground is.
+        float shipSpeed, cruise, floor; // `cruise` is how many times faster the ship really is. `floor` is how far below the ship the ground is.
         bool help, boosted;
     };
     void say(std::string text, Color color) { message = std::move(text); messageColor = color; messageTime = 4; }
@@ -37,14 +41,14 @@ public:
         aim(s);
         instruments(s);
         planetMap(s, width - edge - PLANET_WIDTH - 19, 19);
-        nearbyMap(s, width - edge - NEARBY_SIZE - 19, 19 + PLANET_WIDTH / 2 + 12);
+        if (nearMoon(s.ship) || altitudeOf(s.ship) < 130000) nearbyMap(s, width - edge - NEARBY_SIZE - 19, 19 + PLANET_WIDTH / 2 + 12);
         if (s.help) help();
         if ((messageTime -= dt) > 0) centred(message, height / 4, 26, Fade(messageColor, std::min(messageTime, 1.0f)));
         EndMode2D();
     }
 
 private:
-    static constexpr Color BRIGHT{143, 244, 219, 225}, ENEMY{255, 48, 40, 255}, RESCUE{70, 255, 170, 255}, CITY{255, 226, 160, 255}, PANEL{5, 15, 24, 165};
+    static constexpr Color BRIGHT{143, 244, 219, 225}, ENEMY{255, 48, 40, 255}, ORBITER{150, 240, 255, 255}, RESCUE{70, 255, 170, 255}, CITY{255, 226, 160, 255}, MOON{214, 218, 230, 255}, PANEL{5, 15, 24, 165};
     static constexpr int PLANET_WIDTH = 320, NEARBY_SIZE = 190;
     static constexpr double NEARBY_REACH = 12000; // Metres from the ship to the edge of the second map.
     static constexpr int MOST_WIDTH = 2150; // On ultra-wide screens the panels stay where the eyes can reach them.
@@ -69,18 +73,22 @@ private:
         DrawRectangle(edge + 15, 15, 430, 184, PANEL);
         DrawText("MOUNTAIN FLIGHT  /  JOLT + RAYLIB", edge + 27, 25, 20, BRIGHT);
         const double altitude = altitudeOf(s.ship);
-        const char* lines[] = {altitude < 0 ? "DEPTH     %6.0f m" : altitude < 20000 ? "ALTITUDE  %6.0f m" : "ALTITUDE  %6.1f km", "HEADING   %6.0f deg", "PITCH     %+6.1f deg", "BANK      %+6.1f deg", "SPEED     %6.0f m/s", "RESCUED   %6.0f"};
-        const double values[] = {altitude < 0 ? -altitude : altitude < 20000 ? altitude : altitude / 1000, s.flight.heading(), s.flight.pitch * RAD2DEG, s.flight.roll * RAD2DEG, s.flight.speed, double(s.objects.rescued())};
+        const bool moon = nearMoon(s.ship);
+        const double high = moon ? double(s.floor) : altitude, speed = double(s.flight.speed) * s.cruise;
+        const char* lines[] = {altitude < 0 ? "DEPTH     %6.0f m" : high < 20000 ? "ALTITUDE  %6.0f m" : "ALTITUDE  %6.1f km", "HEADING   %6.0f deg", "PITCH     %+6.1f deg", "BANK      %+6.1f deg", speed < 10000 ? "SPEED     %6.0f m/s" : "SPEED     %6.1f km/s", "RESCUED   %6.0f"};
+        const double values[] = {altitude < 0 ? -altitude : high < 20000 ? high : high / 1000, s.flight.heading(), s.flight.pitch * RAD2DEG, s.flight.roll * RAD2DEG, speed < 10000 ? speed : speed / 1000, double(s.objects.rescued())};
         for (int i = 0; i < 6; ++i) DrawText(TextFormat(lines[i], values[i]), edge + 27, 55 + i * 22, 18, i == 5 ? RESCUE : RAYWHITE);
         if (altitude < 0) DrawText(TextFormat("SEA FLOOR %.0f m", s.floor), edge + 262, 55, 18, {120, 200, 255, 255});
+        if (moon) DrawText("OVER THE MOON", edge + 262, 55, 18, MOON);
+        else if (altitude > 130000) DrawText("DEEP SPACE", edge + 262, 55, 18, MOON);
         if (s.boosted) DrawText("BOOST", edge + 360, 143, 18, {254, 212, 102, 255});
     }
     void help() const {
-        const char* lines[] = {"Mouse: bank, dive and climb", "Left button faster, right slower", "A/D yaw    Q/E strafe    W/S thrust", "V view    R reset    T go to orbit", "F1 help    F11 window    ESC quit"};
-        const int top = height - 183;
-        DrawRectangle(edge + 15, top, 430, 168, PANEL);
+        const char* lines[] = {"M  fly to the moon, then to the next colony", "Mouse: bank, dive and climb", "Left button faster, right slower", "A/D yaw    Q/E strafe    W/S thrust", "V view    R reset    T go to orbit", "F1 help    F11 window    ESC quit"};
+        const int top = height - 208;
+        DrawRectangle(edge + 15, top, 430, 193, PANEL);
         DrawText("TAB  re-create the world", edge + 27, top + 12, 18, BRIGHT);
-        for (int i = 0; i < 5; ++i) DrawText(lines[i], edge + 27, top + 37 + i * 25, 18, RAYWHITE);
+        for (int i = 0; i < 6; ++i) DrawText(lines[i], edge + 27, top + 37 + i * 25, 18, RAYWHITE);
     }
 
     // A mark at a place in the world. Places out of sight get an arrow at the edge of the screen.
@@ -108,6 +116,16 @@ private:
         DrawText(text.c_str(), int(back.x - d.x * 22) - MeasureText(text.c_str(), 16) / 2, int(back.y - d.y * 16) - 8, 16, color);
     }
     void marks(const State& s) const {
+        for (const Satellite& c : s.satellites) if (const double away = length(c.place - s.ship); away > c.radius() * 3 && away < (c.craft == Craft::Horizon ? 60000 : 12000)) mark(s, c.place, ORBITER, (std::string(c.name()) + "  ").c_str(), false);
+        for (const Reaper& r : s.reapers) {
+            const double away = length(r.place - s.ship);
+            if (away > (r.breed == Breed::Eclipse ? 1200 : 350) && away < (r.breed == Breed::Eclipse ? 60000 : 9000)) mark(s, r.place, ENEMY, (std::string(r.name()) + "  ").c_str(), r.breed == Breed::Eclipse);
+        }
+        if (nearMoon(s.ship)) {
+            for (const Colony& c : s.moon.colonies) if (const double away = length(c.place - s.ship); away > 2000 && (&c == s.moon.nearest(s.ship) || dot(normalize(s.ship - MOON_PLACE), c.frame.y) > MOON_RADIUS / length(s.ship - MOON_PLACE) - 0.01)) mark(s, c.at({0, 30, 0}), CITY, (c.name + "  ").c_str(), &c == s.moon.nearest(s.ship));
+            return;
+        }
+        if (altitudeOf(s.ship) > 40000) mark(s, MOON_PLACE, MOON, "MOON  ", altitudeOf(s.ship) > 130000);
         if (altitudeOf(s.ship) > 20000) return;
         if (const Survivor* survivor = s.objects.nearestSurvivor(s.ship)) {
             mark(s, survivor->place, RESCUE, "RESCUE  ", true);
@@ -120,7 +138,6 @@ private:
             } else if (away < 1500) centred(s.shipSpeed > WorldObjects::PICKUP_SPEED ? TextFormat("SLOW DOWN BELOW %.0f m/s TO RESCUE", WorldObjects::PICKUP_SPEED) : "FLY CLOSE TO THE POD", height / 3, 18, RESCUE);
         }
         for (const City& c : s.cities.all()) if (const double away = length(c.middle() - s.ship); away > c.radius * 1.3 && away < c.radius * 4 + 14000) mark(s, c.place(0, 0, c.highest + 60), CITY, (c.name + "  ").c_str(), false);
-        for (const Reaper& r : s.reapers) if (const double away = length(r.place - s.ship); away > 350 && away < 9000) mark(s, r.place, ENEMY, "REAPER  ", false);
     }
 
     static Vector2 onMap(Vec3d place) { // 0 to 1 across and down the map of the planet.
@@ -150,7 +167,8 @@ private:
     void planetMap(const State& s, int left, int top) const {
         const int w = PLANET_WIDTH, h = PLANET_WIDTH / 2;
         DrawRectangle(left - 4, top - 4, w + 8, h + 8, {5, 15, 24, 190});
-        grid(48, 24, s.map.id, [&](float x, float y) {
+        const bool moon = nearMoon(s.ship);
+        grid(48, 24, moon ? s.moon.map.id : s.map.id, [&](float x, float y) {
             const double lon = (x - 0.5) * 2 * PI, lat = (0.5 - y) * PI;
             const unsigned char c = daylight({std::sin(lon) * std::cos(lat), std::sin(lat), std::cos(lon) * std::cos(lat)});
             rlColor4ub(c, c, static_cast<unsigned char>(std::min(255, c + 14)), 240);
@@ -158,6 +176,13 @@ private:
             rlVertex2f(float(left) + x * float(w), float(top) + y * float(h));
         });
         const auto at = [&](Vec3d place) { const Vector2 p = onMap(place); return Vector2{float(left) + p.x * float(w), float(top) + p.y * float(h)}; };
+        if (moon) {
+            for (const Colony& c : s.moon.colonies) DrawRectangleV(Vector2Subtract(at(c.place - MOON_PLACE), {2, 2}), {4, 4}, CITY);
+            arrow(at(s.ship - MOON_PLACE), s.flight.heading() * DEG2RAD);
+            DrawRectangleLines(left - 1, top - 1, w + 2, h + 2, Fade(BRIGHT, 0.6f));
+            DrawText("MOON", left + 5, top + 3, 14, RAYWHITE);
+            return;
+        }
         for (const Storm& storm : s.weather.storms()) if (storm.strength() > 0.3f) DrawCircleV(at(s.weather.fromClouds(storm.middle)), storm.radius * 0.6f / float(4 * FACE_SIZE) * float(w), {225, 228, 240, 150});
         for (const City& c : s.cities.all()) if (c.radius > 1300) DrawRectangleV(Vector2Subtract(at(c.up), {1.5f, 1.5f}), {3, 3}, CITY);
         for (const Survivor& v : s.objects.survivors()) dot2(at(v.place), 1.8f, RESCUE);
@@ -170,10 +195,12 @@ private:
     void nearbyMap(const State& s, int left, int top) const {
         const float size = float(NEARBY_SIZE), half = size / 2, middleX = float(left) + half, middleY = float(top) + half;
         DrawRectangle(left - 4, top - 4, NEARBY_SIZE + 8, NEARBY_SIZE + 8, {5, 15, 24, 190});
-        const Vec3d up = normalize(s.ship), ahead = s.flight.frame.toPlanet({-std::sin(s.flight.yaw), 0, std::cos(s.flight.yaw)}), right = cross(ahead, up);
-        const float here = onMap(s.ship).x;
-        grid(16, 16, s.map.id, [&](float x, float y) {
-            const Vec3d d = normalize(up + right * ((x * 2 - 1) * NEARBY_REACH / PLANET_RADIUS) + ahead * ((1 - y * 2) * NEARBY_REACH / PLANET_RADIUS));
+        const bool moon = nearMoon(s.ship);
+        const double radius = moon ? MOON_RADIUS : PLANET_RADIUS;
+        const Vec3d up = upFrom(s.ship), ahead = s.flight.frame.toPlanet({-std::sin(s.flight.yaw), 0, std::cos(s.flight.yaw)}), right = cross(ahead, up);
+        const float here = onMap(up).x;
+        grid(16, 16, moon ? s.moon.map.id : s.map.id, [&](float x, float y) {
+            const Vec3d d = normalize(up + right * ((x * 2 - 1) * NEARBY_REACH / radius) + ahead * ((1 - y * 2) * NEARBY_REACH / radius));
             Vector2 p = onMap(d);
             p.x -= std::round(p.x - here); // No seam where the map ends.
             const unsigned char c = daylight(d);
@@ -185,10 +212,17 @@ private:
             const Vec3d off = place - s.ship;
             Vector2 p{float(dot(off, right) / NEARBY_REACH), float(-dot(off, ahead) / NEARBY_REACH)};
             const float far = std::max(std::fabs(p.x), std::fabs(p.y));
-            if (far > 1 && (!keep || dot(normalize(place), up) < 0.7)) return;
+            if (far > 1 && (!keep || dot(upFrom(place), up) < 0.5)) return;
             if (far > 0.96f) { p = Vector2Scale(p, 0.96f / far); r *= 0.7f; }
             dot2({middleX + p.x * half, middleY + p.y * half}, r, color);
         };
+        if (moon) {
+            for (const Colony& c : s.moon.colonies) if (length(c.place - s.ship) < 50000) show(c.place, 3.5f, CITY, true);
+            arrow({middleX, middleY}, 0);
+            DrawRectangleLines(left - 1, top - 1, NEARBY_SIZE + 2, NEARBY_SIZE + 2, Fade(BRIGHT, 0.6f));
+            DrawText(TextFormat("%.0f km", NEARBY_REACH / 1000), left + 5, top + NEARBY_SIZE - 18, 14, RAYWHITE);
+            return;
+        }
         BeginScissorMode(int(float(left) * scale), int(float(top) * scale), int(size * scale), int(size * scale));
         for (const Storm& storm : s.weather.storms()) if (storm.strength() > 0.3f) {
             const Vec3d off = s.weather.fromClouds(storm.middle) * PLANET_RADIUS - up * PLANET_RADIUS;
@@ -200,7 +234,8 @@ private:
         }
         EndScissorMode();
         for (const Survivor& v : s.objects.survivors()) show(v.place, 3, RESCUE, &v == s.objects.nearestSurvivor(s.ship));
-        for (const Reaper& r : s.reapers) show(r.place, 3.4f + 1.2f * beat(), ENEMY, true);
+        for (const Satellite& c : s.satellites) if (std::fabs(altitudeOf(c.place) - altitudeOf(s.ship)) < 30000) show(c.place, c.craft == Craft::Horizon ? 4.5f : 3.0f, ORBITER, c.craft == Craft::Horizon);
+        for (const Reaper& r : s.reapers) if (std::fabs(altitudeOf(r.place) - altitudeOf(s.ship)) < 30000) show(r.place, 3.4f + 1.2f * beat(), ENEMY, true);
         arrow({middleX, middleY}, 0);
         DrawRectangleLines(left - 1, top - 1, NEARBY_SIZE + 2, NEARBY_SIZE + 2, Fade(BRIGHT, 0.6f));
         DrawText(TextFormat("%.0f km", NEARBY_REACH / 1000), left + 5, top + NEARBY_SIZE - 18, 14, RAYWHITE);
