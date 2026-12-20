@@ -5,7 +5,8 @@
 namespace {
 constexpr int VOLUME_WIDTH = 64, VOLUME_HEIGHT = 40, VOLUME_SLICES = 32;
 constexpr int NOISE_SIZE = 128;
-constexpr int WEATHER_SIZE = 512; // Along a face of the cube, so a quarter of a kilometre per pixel.
+constexpr int WEATHER_SIZE = 1024; // Along a face of the cube, so a quarter of a kilometre per pixel.
+constexpr int WEATHER_PARTS = 8;   // A face takes this many frames.
 constexpr int SAMPLES = 4;
 
 unsigned makeTexture3D(int width, int height, int depth, int internal, unsigned wrap) {
@@ -177,13 +178,19 @@ void AtmosphereRenderer::setWeather(const WeatherSystem& weather, const SceneVie
     weatherShader.texture("cloudNoise", SLOT_CLOUDS, noise, GL_TEXTURE_3D);
     weatherShader.set("storms", storms, WeatherSystem::STORMS);
     weatherShader.set("strengths", reinterpret_cast<const Vector4*>(strengths), WeatherSystem::STORMS / 4);
+    weatherShader.set("cyclones", weather.cyclones().data(), WeatherSystem::CYCLONES);
     weatherShader.set("cubeSize", float(WEATHER_SIZE));
-    weatherShader.set("cloudTime", cloudTime);
-    for (int i = 0; i < (newWorld ? 6 : 1); ++i, nextFace = (nextFace + 1) % 6) {
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + nextFace), weatherMap, 0);
-        weatherShader.set("cubeFace", nextFace);
+    glEnable(GL_SCISSOR_TEST);
+    if (newWorld) nextPart = 0;
+    for (int i = 0; i < (newWorld ? 6 * WEATHER_PARTS : 1); ++i, nextPart = (nextPart + 1) % (6 * WEATHER_PARTS)) {
+        if (nextPart == 0) mapTime = cloudTime; // The whole map shows one moment, or the parts would not fit together.
+        weatherShader.set("cloudTime", mapTime);
+        glScissor(0, nextPart % WEATHER_PARTS * (WEATHER_SIZE / WEATHER_PARTS), WEATHER_SIZE, WEATHER_SIZE / WEATHER_PARTS);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + nextPart / WEATHER_PARTS), weatherMap, 0);
+        weatherShader.set("cubeFace", nextPart / WEATHER_PARTS);
         drawFullscreen();
     }
+    glDisable(GL_SCISSOR_TEST);
 }
 
 void AtmosphereRenderer::setRays(const GpuShader& shader, const SceneView& view) const {
@@ -307,6 +314,12 @@ void AtmosphereRenderer::finish(const SceneView& view, float flash, float wet) c
     glViewport(0, 0, width, height);
     present.texture("sceneMap", 0, plainColor);
     present.set("screen", Vector2{float(view.width), float(view.height)});
+    Vector2 at{};
+    const float facing = Vector3DotProduct(view.sun, view.forward), tall = std::tan(view.camera.fovy * DEG2RAD / 2), out = std::clamp(float(altitudeOf(view.eye) - 9000) / 40000, 0.0f, 1.0f);
+    const bool ahead = facing > 0.2f && !view.underSea() && view.onScreen(Vector3Scale(view.sun, 1000), at);
+    const float margin = ahead ? std::clamp(1 + std::min({at.x, at.y, float(view.width) - at.x, float(view.height) - at.y}) / (0.15f * float(view.height)), 0.0f, 1.0f) : 0.0f; // Fades just outside the screen.
+    const Vector4 sunAt{at.x, float(view.height) - at.y, 0.0095f / tall * float(view.height) / 2, margin * (0.45f + 0.55f * out)};
+    present.set("sunAt", &sunAt, 1);
     present.set("flash", flash);
     present.set("wet", wet);
     present.set("time", std::fmod(view.time, 600.0f));

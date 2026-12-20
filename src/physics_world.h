@@ -8,7 +8,7 @@
 #include <memory>
 #include <vector>
 
-enum class Thing { Ship, Ground, Boulder, Crate, Barrel, Pod, Spire, Mast, Enemy, Wreck, Ruin, Arch };
+enum class Thing { Ship, Ground, Boulder, Crate, Barrel, Pod, Spire, Mast, Enemy, Wreck, Ruin, Arch, Building };
 
 struct Pose {
     Vec3d place;                      // The middle, in planet space.
@@ -34,6 +34,7 @@ public:
 
     // Call once per frame: adds the ground that the ship is coming to and removes what it has left behind.
     void stream(Vec3d velocity);
+    void streamCity(const City* city, Vec3d velocity); // Makes the buildings near the ship solid, a district at a time.
     void settle(); // Waits until the ground around the ship is there.
 
     void moveShip(Vec3d place);  // Puts it somewhere else, standing still.

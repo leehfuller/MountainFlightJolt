@@ -16,17 +16,17 @@
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
-#include <utility>
-
 #include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 
 namespace {
 constexpr double SHIFT_DISTANCE = 4096;  // The origin moves when the ship is further than this from it.
@@ -100,6 +100,48 @@ GroundShape makeGround(const TileHeights& tile) {
     return {key, result.IsValid() ? result.Get() : JPH::ShapeRefC()};
 }
 
+constexpr int DISTRICTS = 16;           // Along one side of a city.
+constexpr double DISTRICT = City::BLOCK * City::BLOCKS / DISTRICTS, CITY_RANGE = 1100;
+Vec3d districtMiddle(const City& c, int i) { return c.place((i % DISTRICTS - DISTRICTS / 2 + 0.5) * DISTRICT, (i / DISTRICTS - DISTRICTS / 2 + 0.5) * DISTRICT, 0); }
+
+// All the buildings of a district as one shape, along the axes of planet space and around its middle.
+JPH::ShapeRefC makeDistrict(const City& c, const std::vector<const CityPart*>& parts, Vec3d middle) {
+    JPH::StaticCompoundShapeSettings all;
+    all.SetEmbedded();
+    for (const CityPart* p : parts) {
+        const Vec3d foot = c.place(p->x, p->z, p->bottom);
+        const LocalFrame f = LocalFrame::at(foot, c.z);
+        const JPH::Mat44 turn(JPH::Vec4(jolt(toFloat(f.x)), 0), JPH::Vec4(jolt(toFloat(f.y)), 0), JPH::Vec4(jolt(toFloat(f.z)), 0), JPH::Vec4(0, 0, 0, 1));
+        // The shader turns from x towards z, which is the other way round about the axis that points up.
+        const JPH::Quat way = (turn.GetQuaternion().Normalized() * JPH::Quat::sRotation(JPH::Vec3::sAxisY(), -p->turn)).Normalized();
+        const JPH::Vec3 at = jolt(toFloat(foot - middle));
+        const PartShape shape = PartShape(int(p->shape));
+        const float skin = std::min({0.05f, p->halfX * 0.2f, p->halfZ * 0.2f, p->height * 0.1f});
+        if (shape == PartShape::Box && p->taper > 0.99f) { all.AddShape(at + way * JPH::Vec3(0, p->height / 2, 0), way, new JPH::BoxShapeSettings(JPH::Vec3(p->halfX, p->height / 2, p->halfZ), skin)); continue; }
+        if (shape == PartShape::Cylinder && p->taper > 0.99f && p->taper < 1.01f) { all.AddShape(at + way * JPH::Vec3(0, p->height / 2, 0), way, new JPH::CylinderShapeSettings(p->height / 2, p->halfX, skin)); continue; }
+        const bool round = shape == PartShape::Cylinder || shape == PartShape::Dome;
+        const int steps = shape == PartShape::Twisted ? 5 : 1, corners = round ? 10 : 4;
+        for (int s = 0; s < steps; ++s) {
+            JPH::Array<JPH::Vec3> points;
+            for (int k = 0; k < (shape == PartShape::Dome ? 3 : 2); ++k) for (int i = 0; i < corners; ++i) {
+                const float t = shape == PartShape::Dome ? float(k) * 0.4f : float(s + k) / float(steps), angle = round ? float(i) * 2 * PI / float(corners) : 0;
+                float x = round ? std::cos(angle) : i % 2 ? 1.0f : -1.0f, z = round ? std::sin(angle) : i / 2 ? 1.0f : -1.0f;
+                if (shape == PartShape::Gable) x *= 1 - t;
+                const float wide = shape == PartShape::Dome ? std::sqrt(1 - t * t) : Lerp(1, p->taper, t), spin = p->twist * t;
+                x *= p->halfX * wide; z *= p->halfZ * wide;
+                points.push_back({x * std::cos(spin) - z * std::sin(spin), t * p->height, x * std::sin(spin) + z * std::cos(spin)});
+            }
+            if (shape == PartShape::Dome) points.push_back({0, p->height, 0});
+            JPH::Ref<JPH::ConvexHullShapeSettings> hull = new JPH::ConvexHullShapeSettings(points, skin);
+            if (!hull->Create().HasError()) all.AddShape(at, way, hull);
+        }
+    }
+    if (all.mSubShapes.empty()) return {};
+    const JPH::ShapeSettings::ShapeResult result = all.Create();
+    if (result.HasError()) { TraceLog(LOG_WARNING, "PHYSICS: No shape for a district: %s", result.GetError().c_str()); return {}; }
+    return result.Get();
+}
+
 #ifdef JPH_ENABLE_ASSERTS
 // Debug builds check much more. Say what went wrong before the debugger stops.
 bool reportFailedCheck(const char* expression, const char* message, const char* file, JPH::uint line) {
@@ -137,6 +179,10 @@ struct PhysicsWorld::Inside final : JPH::ContactListener {
     std::unordered_map<int, Item> items;
     std::map<std::pair<Thing, int>, JPH::Ref<JPH::ShapeSettings>> relics;
     int nextItem = 1;
+
+    const City* city = nullptr; // The one whose buildings are solid,
+    std::vector<std::vector<const CityPart*>> districts; // what stands in each of its districts,
+    std::unordered_map<int, JPH::BodyID> built;          // and those that are near.
 
     std::unordered_map<uint64_t, std::pair<JPH::BodyID, TileKey>> ground;
     // One thread turns heights into shapes, so that flying never has to wait for it.
@@ -275,6 +321,45 @@ void PhysicsWorld::stream(Vec3d velocity) {
         in->bodies().DestroyBody(body);
         return true;
     });
+}
+
+void PhysicsWorld::streamCity(const City* city, Vec3d velocity) {
+    const Vec3d at = ship(), middle = at + velocity * 0.35;
+    const auto forget = [&](JPH::BodyID body) { if (!body.IsInvalid()) { in->bodies().RemoveBody(body); in->bodies().DestroyBody(body); } };
+    if (city != in->city) {
+        for (const auto& [i, body] : in->built) forget(body);
+        in->built.clear();
+        in->city = city;
+        in->districts.assign(DISTRICTS * DISTRICTS, {});
+        if (city) for (const CityPart& p : city->parts) {
+            if (p.height < 2.5f && p.bottom > 12) continue; // Too small to matter.
+            const auto index = [](float x) { return std::clamp(int(std::floor(x / DISTRICT)) + DISTRICTS / 2, 0, DISTRICTS - 1); };
+            in->districts[size_t(index(p.z) * DISTRICTS + index(p.x))].push_back(&p);
+        }
+    }
+    if (!city) return;
+    const double range = CITY_RANGE + length(velocity) * 0.7;
+    std::vector<std::pair<double, int>> wanted;
+    for (int i = 0; i < DISTRICTS * DISTRICTS; ++i) {
+        if (in->districts[size_t(i)].empty()) continue;
+        const Vec3d there = districtMiddle(*city, i);
+        const bool here = in->built.contains(i);
+        const double away = std::min(length(there - middle), length(there - at));
+        if (!here && away < range) wanted.push_back({length(there - at), i});
+        if (here && away > range + 900) { forget(in->built[i]); in->built.erase(i); }
+    }
+    std::sort(wanted.begin(), wanted.end());
+    for (size_t k = 0; k < std::min(wanted.size(), size_t(3)); ++k) {
+        const int i = wanted[k].second;
+        const Vec3d there = districtMiddle(*city, i);
+        const JPH::ShapeRefC shape = makeDistrict(*city, in->districts[size_t(i)], there);
+        in->built[i] = JPH::BodyID();
+        if (!shape) continue;
+        JPH::BodyCreationSettings settings(shape, in->local(there), JPH::Quat::sIdentity(), JPH::EMotionType::Static, Layers::STILL);
+        settings.mUserData = JPH::uint64(Thing::Building);
+        settings.mFriction = 0.5f;
+        in->built[i] = in->bodies().CreateAndAddBody(settings, JPH::EActivation::DontActivate);
+    }
 }
 
 void PhysicsWorld::settle() {

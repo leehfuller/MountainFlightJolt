@@ -1,6 +1,7 @@
 // The ground of the whole planet. Six square faces are split into ever smaller tiles, and the graphics card makes a tile
 // when the viewer comes near it. Every tile has the same number of samples, so a tile half the size shows twice the detail.
 #pragma once
+#include "cities.h"
 #include "geometry.h"
 #include "gpu.h"
 
@@ -11,10 +12,10 @@
 #include <vector>
 
 constexpr int TILE_QUADS = 256;                                 // Height samples along a tile, 4 m apart in the finest.
-constexpr int FINEST_LEVEL = 7;                                 // Level 0 is a whole face, and each level halves the size.
+constexpr int FINEST_LEVEL = 8;                                 // Level 0 is a whole face, and each level halves the size.
 constexpr double FINEST_TILE = FACE_SIZE / (1 << FINEST_LEVEL); // 1024 m
 constexpr int HEIGHT_BORDER = 8, HEIGHT_SIZE = TILE_QUADS + 1 + 2 * HEIGHT_BORDER;
-constexpr float HEIGHT_LOW = -1300.0f, HEIGHT_SPAN = 4200.0f;   // Heights are stored as 16 bits over this range.
+constexpr float HEIGHT_LOW = -1300.0f, HEIGHT_SPAN = 5600.0f;   // Heights are stored as 16 bits over this range.
 constexpr float HIGHEST_GROUND = HEIGHT_LOW + HEIGHT_SPAN;
 // A tile is used up to this many times its own size away. Raise it for more detail far away, lower it for speed.
 constexpr double LEVEL_REACH = 3.9;
@@ -67,6 +68,8 @@ public:
     double heightAt(Vec3d place) const { return std::max(floorAt(place), 0.0); } // The same, but 0 on the sea.
     double roughFloorAt(Vec3d place) const;  // Works everywhere at once, but leaves out everything small.
     double roughHeightAt(Vec3d place) const { return std::max(roughFloorAt(place), 0.0); }
+    double clearAt(Vec3d place) const { return std::max(heightAt(place), towns.roofAt(place)); } // Above the buildings too.
+    const Cities& cities() const { return towns; }
     const Tile* find(const TileKey& key) const;
     std::vector<const Tile*> finestNear(Vec3d place, double radius) const; // Finest tiles within a distance.
     float sunlightAt(Vec3d place) const; // 1 in the sun, and 0 at night or in the shadow of a mountain.
@@ -76,6 +79,8 @@ public:
     unsigned climateMap() const { return climate; }
     unsigned regionMap() const { return region; }
     unsigned featureMap() const { return feature; }
+    unsigned wildMap() const { return wild; }
+    unsigned settledMap() const { return settled; }
     Texture2D map() const { return mapTexture; } // The whole planet: 360 degrees across and 180 down, north at the top.
     int tileCount() const { return int(tiles.size()); }
     int waiting() const { return int(wanted.size()); }
@@ -84,8 +89,12 @@ public:
 private:
     struct Wish { TileKey key; double urgency; };
     struct Textures { unsigned height, surface, cover; };
-    unsigned makeCube(int size, int internal, unsigned format, unsigned type, const char* source, const char* name);
+    unsigned makeCube(int size, int internal, unsigned format, unsigned type, const GpuShader& shader);
+    void drawCube(unsigned id, int size, const GpuShader& shader);
+    void readBase();     // Copies the rough heights to the processor.
+    void settle();       // Finds places for the cities and plans them.
     void bindPlanet(const GpuShader& shader) const;
+    void bindCities(const GpuShader& shader, const TileKey* key) const; // Those that matter to a tile, or all.
     void setPlace(const GpuShader& shader, const TileKey& key, double texel) const;
     void look(const TileKey& key, Vec3d viewer, Vec3d ahead);
     void make(const TileKey& key);
@@ -93,7 +102,8 @@ private:
     void dropOld();
 
     uint32_t seed;
-    unsigned climate = 0, region = 0, feature = 0, base = 0;
+    unsigned climate = 0, region = 0, feature = 0, wild = 0, settled = 0, base = 0;
+    Cities towns;
     Texture2D mapTexture{};
     std::vector<uint16_t> baseHeights; // Six faces in OpenGL's cube map order.
     GpuShader land, erosion, smoothing, surface, cover;

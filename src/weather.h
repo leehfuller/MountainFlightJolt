@@ -25,7 +25,7 @@ struct Lightning {
 
 class WeatherSystem {
 public:
-    static constexpr int STORMS = 36;
+    static constexpr int STORMS = 48, CYCLONES = 10;
     static constexpr double WIND = 28; // Metres per second at the equator, towards the east.
 
     // Some distance ahead of the starting place there is always a storm.
@@ -38,6 +38,7 @@ public:
     Vec3d toClouds(Vec3d direction) const;
 
     const std::vector<Storm>& storms() const { return all; }
+    const std::vector<Vector4>& cyclones() const { return whirls; } // Direction that turns with the wind, and radius. Negative if it turns the other way.
     const std::vector<Lightning>& lightning() const { return flashes; }
     double turned() const { return angle; } // Radians since the start.
     double time() const { return seconds; }
@@ -46,6 +47,7 @@ private:
     Storm newStorm();
     std::mt19937 random;
     std::vector<Storm> all;
+    std::vector<Vector4> whirls;
     std::vector<Lightning> flashes;
     double angle = 0, seconds = 0;
 };

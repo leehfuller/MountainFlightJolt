@@ -7,7 +7,7 @@
 namespace {
 // The ground is a quadtree of square nodes, all drawn with the same small grid. Each level down has half the size.
 constexpr int PATCH_QUADS = 64;
-constexpr int LAST_LEVEL = 10; // 128 m nodes with 2 m triangles. Below FINEST_LEVEL, nodes share the heights of a tile.
+constexpr int LAST_LEVEL = 11; // 128 m nodes with 2 m triangles. Below FINEST_LEVEL, nodes share the heights of a tile.
 constexpr int DETAIL_SIZE = 1024;
 
 constexpr int TREE_SQUARE_CELLS = 16, TREE_SQUARES = 8; // A finest tile has 8 x 8 squares of 128 m.
@@ -240,6 +240,19 @@ void PlanetRenderer::useShared(const GpuShader& shader, const TerrainSystem& ter
     shader.texture("climateMap", SLOT_CLIMATE, terrain.climateMap(), GL_TEXTURE_CUBE_MAP);
     shader.texture("regionMap", SLOT_REGION, terrain.regionMap(), GL_TEXTURE_CUBE_MAP);
     shader.texture("featureMap", SLOT_FEATURE, terrain.featureMap(), GL_TEXTURE_CUBE_MAP);
+    shader.texture("wildMap", SLOT_WILD, terrain.wildMap(), GL_TEXTURE_CUBE_MAP);
+    shader.texture("settledMap", SLOT_SETTLED, terrain.settledMap(), GL_TEXTURE_CUBE_MAP);
+    const City* city = view.city;
+    shader.set("cityOn", view.citySeen ? 1.0f : 0.0f);
+    // Both textures are always there, even if they are not used. Without them, some drivers translate the shader again, which takes half a second.
+    shader.texture("blockMap", SLOT_BLOCKS, city ? city->blockMap : 0);
+    shader.texture("cityShadowMap", SLOT_CITY_SHADOW, view.cityShadowMap);
+    shader.set("cityShadowOn", view.citySunny ? 1.0f : 0.0f);
+    shader.set("cityShadow", view.cityShadow);
+    if (city) {
+        shader.set("cityAt", view.relative(city->middle()));
+        shader.set("cityAxes", view.frame.toLocal(city->x), view.frame.toLocal(city->up), view.frame.toLocal(city->z));
+    }
     for (int i = 0; i < 6; ++i) shader.texture(DETAIL_NAMES[i], SLOT_DETAIL + i, details[i]);
 }
 

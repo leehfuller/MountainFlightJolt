@@ -54,6 +54,8 @@ add_executable(MountainFlight
   src/main.cpp src/hud.h src/flight_controller.h src/geometry.h src/gpu.h src/scene_view.h
   src/terrain_system.cpp src/terrain_system.h src/terrain_shaders.h src/world_shaders.h
   src/planet_renderer.cpp src/planet_renderer.h src/plants.h
+  src/cities.cpp src/cities.h
+  src/city_renderer.cpp src/city_renderer.h
   src/atmosphere_renderer.cpp src/atmosphere_renderer.h src/sky_shaders.h
   src/weather.cpp src/weather.h
   src/water_effects.cpp src/water_effects.h

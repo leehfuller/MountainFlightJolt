@@ -1,4 +1,5 @@
 #include "terrain_system.h"
+#include "parallel.h"
 #include "world_shaders.h"
 
 #include <cstring>
@@ -7,13 +8,23 @@ namespace {
 constexpr int SURFACE_SIZE = 264, COVER_SIZE = 136, COVER_BORDER = 4, COVER_CELLS = 128;
 constexpr int BASE_SIZE = 2048, CLIMATE_SIZE = 1024, FEATURE_SIZE = 1024;
 constexpr int MAP_WIDTH = 2048, MAP_HEIGHT = 1024;
-constexpr int MOST_TILES = 900; // About 0.6 MB of graphics memory each.
+constexpr int MOST_TILES = 1000; // About 0.6 MB of graphics memory each.
 static_assert(HEIGHT_SIZE == 273 && TILE_QUADS == 256, "Also change the constants in world_shaders.h");
 
 void setMipmaps(int last) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, last);
     glTexParameterf(GL_TEXTURE_2D, 0x84FE /* GL_TEXTURE_MAX_ANISOTROPY_EXT */, 8.0f);
+}
+// OpenGL's way of finding the face of a cube map and the place on it, 0 to 1.
+struct CubePoint { int face; double s, t; };
+CubePoint cubePoint(Vec3d d) {
+    const double x = std::fabs(d.x), y = std::fabs(d.y), z = std::fabs(d.z);
+    int face; double s, t, m;
+    if (x >= y && x >= z) { face = d.x > 0 ? 0 : 1; s = d.x > 0 ? -d.z : d.z; t = -d.y; m = x; }
+    else if (y >= z) { face = d.y > 0 ? 2 : 3; s = d.x; t = d.y > 0 ? d.z : -d.z; m = y; }
+    else { face = d.z > 0 ? 4 : 5; s = d.z > 0 ? d.x : -d.x; t = -d.y; m = z; }
+    return {face, (s / m + 1) / 2, (t / m + 1) / 2};
 }
 } // namespace
 
@@ -29,16 +40,20 @@ TerrainSystem::TerrainSystem(uint32_t worldSeed) : seed(worldSeed) {
     while (glGetError() != GL_NO_ERROR) {}
     glGenFramebuffers(1, &framebuffer);
     glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
-    climate = makeCube(CLIMATE_SIZE, GL_RGBA16, GL_RGBA, GL_UNSIGNED_SHORT, CLIMATE_SHADER, "the climate");
-    region = makeCube(CLIMATE_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, REGION_SHADER, "the regions");
-    feature = makeCube(FEATURE_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, FEATURE_SHADER, "the special landscapes");
-    base = makeCube(BASE_SIZE, GL_R16, GL_RED, GL_UNSIGNED_SHORT, LAND_SHADER, "the rough heights");
+    land = GpuShader(FULLSCREEN_VERTEX_SHADER, LAND_SHADER, "the land");
+    const auto bytes = [&](const char* source, const char* name) { return makeCube(FEATURE_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GpuShader(FULLSCREEN_VERTEX_SHADER, source, name)); };
+    climate = makeCube(CLIMATE_SIZE, GL_RGBA16, GL_RGBA, GL_UNSIGNED_SHORT, GpuShader(FULLSCREEN_VERTEX_SHADER, CLIMATE_SHADER, "the climate"));
+    region = bytes(REGION_SHADER, "the regions");
+    feature = bytes(FEATURE_SHADER, "the special landscapes");
+    wild = bytes(WILD_SHADER, "the rare landscapes");
+    base = makeCube(BASE_SIZE, GL_R16, GL_RED, GL_UNSIGNED_SHORT, land);
     baseHeights.resize(size_t(BASE_SIZE) * BASE_SIZE * 6);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, base);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    for (int face = 0; face < 6; ++face)
-        glGetTexImage(GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face), 0, GL_RED, GL_UNSIGNED_SHORT, baseHeights.data() + size_t(face) * BASE_SIZE * BASE_SIZE);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    readBase();
+    settle();
+    bindCities(land, nullptr);
+    drawCube(base, BASE_SIZE, land); // Again, with the ground of the cities.
+    readBase();
+    bindCities(land, nullptr);
 
     const GpuShader mapShader(FULLSCREEN_VERTEX_SHADER, MAP_SHADER, "the map");
     mapTexture = {makeTexture2D(MAP_WIDTH, MAP_HEIGHT, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE), MAP_WIDTH, MAP_HEIGHT, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
@@ -55,7 +70,6 @@ TerrainSystem::TerrainSystem(uint32_t worldSeed) : seed(worldSeed) {
     SetTextureFilter(mapTexture, TEXTURE_FILTER_TRILINEAR);
     SetTextureWrap(mapTexture, TEXTURE_WRAP_REPEAT);
 
-    land = GpuShader(FULLSCREEN_VERTEX_SHADER, LAND_SHADER, "the land");
     erosion = GpuShader(FULLSCREEN_VERTEX_SHADER, EROSION_SHADER, "erosion");
     smoothing = GpuShader(FULLSCREEN_VERTEX_SHADER, SMOOTH_SHADER, "smoothing");
     surface = GpuShader(FULLSCREEN_VERTEX_SHADER, SURFACE_SHADER, "the surface");
@@ -72,7 +86,8 @@ TerrainSystem::~TerrainSystem() {
         glDeleteTextures(1, &tile->height); glDeleteTextures(1, &tile->surface); glDeleteTextures(1, &tile->cover);
     }
     for (const Textures& t : spare) { glDeleteTextures(1, &t.height); glDeleteTextures(1, &t.surface); glDeleteTextures(1, &t.cover); }
-    for (const unsigned id : {climate, region, feature, base, scratch[0], scratch[1]}) glDeleteTextures(1, &id);
+    for (const unsigned id : {climate, region, feature, wild, settled, base, scratch[0], scratch[1]}) glDeleteTextures(1, &id);
+    for (const City& city : towns.all()) glDeleteTextures(1, &city.blockMap);
     glDeleteFramebuffers(1, &framebuffer);
     UnloadTexture(mapTexture);
 }
@@ -83,11 +98,85 @@ void TerrainSystem::bindPlanet(const GpuShader& shader) const {
     shader.texture("regionMap", 2, region, GL_TEXTURE_CUBE_MAP);
     shader.texture("featureMap", 3, feature, GL_TEXTURE_CUBE_MAP);
     shader.texture("baseMap", 4, base, GL_TEXTURE_CUBE_MAP);
+    shader.texture("wildMap", 8, wild, GL_TEXTURE_CUBE_MAP);
+    shader.texture("settledMap", 9, settled, GL_TEXTURE_CUBE_MAP);
     shader.set("sunDir", toFloat(SUN_DIRECTION));
 }
 
-unsigned TerrainSystem::makeCube(int size, int internal, unsigned format, unsigned type, const char* source, const char* name) {
-    const GpuShader shader(FULLSCREEN_VERTEX_SHADER, source, name);
+void TerrainSystem::bindCities(const GpuShader& shader, const TileKey* key) const {
+    Vector4 places[Cities::MOST]; float levels[Cities::MOST]; int count = 0;
+    const Vec3d middle = key ? directionOf({key->face, key->u(), key->v()}) : Vec3d{};
+    for (const City& c : towns.all()) {
+        if (key && length(c.up - middle) * PLANET_RADIUS > key->size() * 0.85 + c.radius * 1.8) continue;
+        places[count] = {float(c.up.x), float(c.up.y), float(c.up.z), float(c.radius)};
+        levels[count++] = float(c.level);
+    }
+    shader.set("cityCount", count);
+    if (count) { shader.set("cities", places, count); shader.set("cityLevels", levels, count); }
+}
+
+void TerrainSystem::readBase() {
+    glBindTexture(GL_TEXTURE_CUBE_MAP, base);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    for (int face = 0; face < 6; ++face)
+        glGetTexImage(GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face), 0, GL_RED, GL_UNSIGNED_SHORT, baseHeights.data() + size_t(face) * BASE_SIZE * BASE_SIZE);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+}
+
+void TerrainSystem::settle() {
+    constexpr int SITE_SIZE = 512, PLAN = 256;
+    const unsigned map = makeCube(SITE_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GpuShader(FULLSCREEN_VERTEX_SHADER, SITE_SHADER, "places for cities"));
+    std::vector<uint8_t> sites(size_t(SITE_SIZE) * SITE_SIZE * 4 * 6);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, map);
+    for (int face = 0; face < 6; ++face) glGetTexImage(GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face), 0, GL_RGBA, GL_UNSIGNED_BYTE, sites.data() + size_t(face) * SITE_SIZE * SITE_SIZE * 4);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    glDeleteTextures(1, &map);
+    towns.choose(seed, [&](Vec3d d) { return roughFloorAt(d); }, [&](Vec3d d) {
+        const CubePoint p = cubePoint(d);
+        const auto index = [](double t) { return std::clamp(int(t * SITE_SIZE), 0, SITE_SIZE - 1); };
+        const uint8_t* s = &sites[((size_t(p.face) * SITE_SIZE + size_t(index(p.t))) * SITE_SIZE + size_t(index(p.s))) * 4];
+        return Cities::Site{s[0] > 127, float(s[1]) / 255, float(s[2]) / 255};
+    });
+
+    // The real heights of each place tell the planners where the water is.
+    std::vector<City>& all = towns.all();
+    std::vector<std::vector<float>> plans(all.size(), std::vector<float>(size_t(PLAN) * PLAN));
+    const unsigned plan = makeTexture2D(PLAN, PLAN, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, plan, 0);
+    glViewport(0, 0, PLAN, PLAN);
+    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
+    bindPlanet(land);
+    bindCities(land, nullptr);
+    land.set("texel", 32.0f);
+    for (size_t i = 0; i < all.size(); ++i) {
+        const City& c = all[i];
+        land.set("planAxes", toFloat(c.x), toFloat(c.up), toFloat(c.z));
+        land.set("planRound", float(c.round()));
+        drawFullscreen();
+        glReadPixels(0, 0, PLAN, PLAN, GL_RED, GL_FLOAT, plans[i].data());
+    }
+    land.set("planRound", 0.0f);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteTextures(1, &plan);
+    parallelFor(int(all.size()), [&](int i) { Cities::build(all[size_t(i)], plans[size_t(i)]); });
+    for (City& c : all) {
+        c.blockMap = makeTexture2D(City::BLOCKS, City::BLOCKS, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST);
+        glBindTexture(GL_TEXTURE_2D, c.blockMap);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, City::BLOCKS, City::BLOCKS, GL_RGBA, GL_UNSIGNED_BYTE, c.blocks.data());
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    const GpuShader shader(FULLSCREEN_VERTEX_SHADER, SETTLED_SHADER, "towns and farmland");
+    std::vector<Vector4> places;
+    for (const City& c : all) places.push_back({float(c.up.x), float(c.up.y), float(c.up.z), float(c.radius)});
+    shader.set("cityCount", int(places.size()));
+    if (!places.empty()) shader.set("allCities", places.data(), int(places.size()));
+    settled = makeCube(FEATURE_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, shader);
+    TraceLog(LOG_INFO, "WORLD: %d cities", int(all.size()));
+}
+
+unsigned TerrainSystem::makeCube(int size, int internal, unsigned format, unsigned type, const GpuShader& shader) {
     unsigned id = 0;
     glGenTextures(1, &id);
     glBindTexture(GL_TEXTURE_CUBE_MAP, id);
@@ -96,6 +185,11 @@ unsigned TerrainSystem::makeCube(int size, int internal, unsigned format, unsign
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    drawCube(id, size, shader);
+    return id;
+}
+
+void TerrainSystem::drawCube(unsigned id, int size, const GpuShader& shader) {
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glViewport(0, 0, size, size);
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
@@ -110,7 +204,6 @@ unsigned TerrainSystem::makeCube(int size, int internal, unsigned format, unsign
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     restoreRaylibState();
     glEnable(GL_BLEND);
-    return id;
 }
 
 void TerrainSystem::setPlace(const GpuShader& shader, const TileKey& key, double texel) const {
@@ -150,10 +243,10 @@ void TerrainSystem::make(const TileKey& key) {
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
 
     target(scratch[0], HEIGHT_SIZE);
-    bindPlanet(land); setPlace(land, key, texel);
+    bindPlanet(land); bindCities(land, &key); setPlace(land, key, texel);
     drawFullscreen();
     target(scratch[1], HEIGHT_SIZE);
-    bindPlanet(erosion); setPlace(erosion, key, texel);
+    bindPlanet(erosion); bindCities(erosion, &key); setPlace(erosion, key, texel);
     erosion.texture("heightMap", 5, scratch[0]);
     drawFullscreen();
     target(tile.height, HEIGHT_SIZE);
@@ -187,6 +280,10 @@ void TerrainSystem::make(const TileKey& key) {
     cover.set("texel", float(key.size() / COVER_CELLS));
     cover.texture("heightMap", 5, tile.height);
     cover.texture("surfaceMap", 6, tile.surface);
+    const City* city = key.level >= 5 ? towns.near(directionOf({key.face, key.u(), key.v()}), key.size()) : nullptr;
+    cover.set("cityOn", city ? 1.0f : 0.0f);
+    cover.texture("blockMap", 10, city ? city->blockMap : towns.all().empty() ? 0 : towns.all()[0].blockMap);
+    if (city) { cover.set("cityPlan", toFloat(city->x), toFloat(city->up), toFloat(city->z)); cover.set("cityRound", float(city->round())); }
     drawFullscreen();
     if (finest) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, tile.buffers[1]);
@@ -321,13 +418,9 @@ double TerrainSystem::floorAt(Vec3d place) const {
 }
 
 double TerrainSystem::roughFloorAt(Vec3d d) const {
-    // OpenGL's way of finding the face of a cube map and the place on it.
-    const double x = std::fabs(d.x), y = std::fabs(d.y), z = std::fabs(d.z);
-    int face; double s, t, m;
-    if (x >= y && x >= z) { face = d.x > 0 ? 0 : 1; s = d.x > 0 ? -d.z : d.z; t = -d.y; m = x; }
-    else if (y >= z) { face = d.y > 0 ? 2 : 3; s = d.x; t = d.y > 0 ? d.z : -d.z; m = y; }
-    else { face = d.z > 0 ? 4 : 5; s = d.z > 0 ? d.x : -d.x; t = -d.y; m = z; }
-    const double gx = (s / m + 1) / 2 * BASE_SIZE - 0.5, gy = (t / m + 1) / 2 * BASE_SIZE - 0.5;
+    const CubePoint p = cubePoint(d);
+    const int face = p.face;
+    const double gx = p.s * BASE_SIZE - 0.5, gy = p.t * BASE_SIZE - 0.5;
     const int ix = int(std::floor(gx)), iy = int(std::floor(gy));
     const auto at = [&](int i, int j) {
         const uint16_t h = baseHeights[(size_t(face) * BASE_SIZE + size_t(std::clamp(j, 0, BASE_SIZE - 1))) * BASE_SIZE + size_t(std::clamp(i, 0, BASE_SIZE - 1))];

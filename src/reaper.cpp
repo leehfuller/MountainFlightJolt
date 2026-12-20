@@ -240,7 +240,7 @@ ReaperPack::ReaperPack(const TerrainSystem& t, uint32_t seed, Vec3d start, Vec3d
     for (int i = 0; i < COUNT; ++i) {
         Reaper r;
         const Vec3d up = normalize(home + (heading * ahead[i] + side * across[i]) * (1 / PLANET_RADIUS));
-        r.place = up * (PLANET_RADIUS + terrain.heightAt(up) + CLEARANCE);
+        r.place = up * (PLANET_RADIUS + terrain.clearAt(up) + CLEARANCE);
         r.frame = LocalFrame::at(r.place, i == 0 ? side * -1 : heading);
         r.phase = float(i) * 2.1f;
         r.wait = 5 + 4 * float(i);
@@ -278,13 +278,13 @@ void ReaperPack::step(PhysicsWorld& physics, Vec3d ship, float dt) {
         // Stay above the highest ground of the next seconds.
         const Vec3d level = r.frame.toPlanet({-std::sin(r.yaw), 0, std::cos(r.yaw)});
         double highest = 0;
-        for (int i = 0; i <= 8; ++i) highest = std::max(highest, terrain.heightAt(r.place + level * (i * 200.0)) - i * 45.0);
+        for (int i = 0; i <= 8; ++i) highest = std::max(highest, terrain.clearAt(r.place + level * (i * 200.0)) - i * 45.0);
         const float error = float(highest + CLEARANCE + 60 * std::sin(GetTime() * 0.21 + r.phase) - altitudeOf(r.place));
         const float wanted = std::clamp(error / 420, -0.45f, 0.75f);
         r.pitch += (wanted - r.pitch) * (1 - std::exp(-1.3f * dt));
         r.speed += (190 + 50 * std::sin(float(GetTime()) * 0.13f + r.phase) - 60 * r.charge - r.speed) * (1 - std::exp(-0.8f * dt));
         r.place = r.place + r.frame.toPlanet(Vector3Scale(r.forward(), r.speed * dt));
-        const double floor = terrain.heightAt(r.place) + 45;
+        const double floor = terrain.clearAt(r.place) + 45;
         if (altitudeOf(r.place) < floor) r.place = normalize(r.place) * (PLANET_RADIUS + floor);
         r.frame.moveTo(r.place);
 

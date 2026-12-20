@@ -45,7 +45,8 @@ private:
     float keepClouds = 0;                                     // 0 after a jump, when the last frame is of no use.
     SceneView lastView;
     int width = 0, height = 0;
-    int nextFace = 0;                                         // One face of the weather map is renewed per frame.
+    int nextPart = 0;             // Which part of the weather map is made next.
+    float mapTime = 0;                                         // One face of the weather map is renewed per frame.
     Vector2 cloudTurn{1, 0};
     float cloudTime = 0, lightning = 0;
     Vector4 flashes[6]{};

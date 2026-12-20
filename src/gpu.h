@@ -42,6 +42,7 @@ public:
         glUniformMatrix3fv(at(name), 1, GL_FALSE, f);
     }
     void set(const char* name, const Vector4* v, int count) const { use(); glUniform4fv(at(name), count, &v->x); }
+    void set(const char* name, const float* v, int count) const { use(); glUniform1fv(at(name), count, v); }
     // Puts a texture in a slot and tells the shader about it.
     void texture(const char* name, int slot, unsigned id, unsigned target = GL_TEXTURE_2D) const {
         set(name, slot);
@@ -76,7 +77,7 @@ inline void drawFullscreen() {
 }
 
 // Leaves OpenGL as raylib expects to find it.
-inline void restoreRaylibState(int usedSlots = 17) {
+inline void restoreRaylibState(int usedSlots = 24) {
     for (int i = usedSlots; i >= 0; --i) {
         glActiveTexture(GLenum(GL_TEXTURE0 + i));
         glBindTexture(GL_TEXTURE_2D, 0);

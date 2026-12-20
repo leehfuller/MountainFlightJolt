@@ -125,6 +125,7 @@ void WorldObjects::addItem(PhysicsWorld& physics, Thing thing, uint64_t tile, Ve
 void WorldObjects::fill(PhysicsWorld& physics, const Tile& tile) {
     const uint64_t id = tile.key.packed();
     filled[id] = 1;
+    if (terrain.cities().near(directionOf({tile.key.face, tile.key.u(), tile.key.v()}), FINEST_TILE * 0.6)) return; // People keep their cities tidy.
     std::mt19937 luck(uint32_t(id ^ id >> 24) * 2654435761u + seed);
     const auto chance = [&] { return float(luck() >> 8) / 16777216.0f; };
     struct Spot { Vec3d up; float height, slope; };
@@ -199,7 +200,7 @@ Survivor WorldObjects::newSurvivor(Vec3d near, double closest, double furthest) 
         const Vec3d up = f.y * std::cos(far / PLANET_RADIUS) + (f.x * std::sin(angle) + f.z * std::cos(angle)) * std::sin(far / PLANET_RADIUS);
         const double h = terrain.roughHeightAt(up), bend = std::fabs(terrain.roughHeightAt(up + f.x * 0.001) - h) + std::fabs(terrain.roughHeightAt(up + f.z * 0.001) - h);
         best = up;
-        if (h > 6 && h < 900 && bend < 25 && dot(up, SUN_DIRECTION) > 0.1) break; // On dry, gentle ground by daylight.
+        if (h > 6 && h < 900 && bend < 25 && !terrain.cities().near(up, 400) && dot(up, SUN_DIRECTION) > 0.1) break; // On dry, gentle ground by daylight.
     }
     return {best * (PLANET_RADIUS + terrain.heightAt(best) + 5)};
 }

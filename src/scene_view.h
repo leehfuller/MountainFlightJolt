@@ -4,6 +4,8 @@
 #include "geometry.h"
 #include "gpu.h"
 
+struct City;
+
 struct SceneView {
     Vec3d eye;             // The camera in planet space.
     LocalFrame frame;      // Axes that the scene is drawn in.
@@ -16,6 +18,10 @@ struct SceneView {
     int width = 1, height = 1;
     Matrix shipShadow{};   // See ShipModel::castShadow().
     unsigned shipShadowMap = 0;
+    const City* city = nullptr; // The nearest one. See CityRenderer::prepare().
+    bool citySeen = false, citySunny = false; // Whether it is near enough to be seen, and whether its buildings cast shadows.
+    Matrix cityShadow{};
+    unsigned cityShadowMap = 0;
 
     Vector3 lampAt{}, lampDir{0, 0, 1}; // The ship's searchlight, for dark water.
     float lampPower = 0;
@@ -52,4 +58,5 @@ struct SceneView {
 
 // Texture slots while drawing the scene.
 enum Slot { SLOT_HEIGHT, SLOT_PARENT_HEIGHT, SLOT_SURFACE, SLOT_PARENT_SURFACE, SLOT_COVER, SLOT_DETAIL, SLOT_FOLIAGE = SLOT_DETAIL + 5,
-            SLOT_CLIMATE, SLOT_REGION, SLOT_FEATURE, SLOT_SHIP_SHADOW, SLOT_AIR, SLOT_SUNLIGHT, SLOT_CLOUDS, SLOT_WEATHER, SLOT_COUNT };
+            SLOT_CLIMATE, SLOT_REGION, SLOT_FEATURE, SLOT_SHIP_SHADOW, SLOT_AIR, SLOT_SUNLIGHT, SLOT_CLOUDS, SLOT_WEATHER,
+            SLOT_WILD, SLOT_SETTLED, SLOT_BLOCKS, SLOT_CITY_SHADOW, SLOT_COUNT };

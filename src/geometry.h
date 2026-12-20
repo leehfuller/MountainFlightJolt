@@ -25,8 +25,8 @@ inline Vector3 toFloat(Vec3d a) { return {float(a.x), float(a.y), float(a.z)}; }
 inline Vec3d toDouble(Vector3 a) { return {a.x, a.y, a.z}; }
 
 // Each face of the cube is FACE_SIZE metres along its middle lines, which sets the radius of the planet.
-constexpr double FACE_SIZE = 131072.0;
-constexpr double PLANET_RADIUS = FACE_SIZE * 2 / 3.14159265358979323846; // 83.4 km
+constexpr double FACE_SIZE = 262144.0;
+constexpr double PLANET_RADIUS = FACE_SIZE * 2 / 3.14159265358979323846; // 166.9 km
 
 // Where the sun is, in planet space. The planet does not turn, so one side always has day and the other night.
 inline const Vec3d SUN_DIRECTION = normalize({0.86, 0.22, 0.46});

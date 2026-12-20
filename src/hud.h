@@ -16,6 +16,7 @@ public:
         const WorldObjects& objects;
         const WeatherSystem& weather;
         const std::vector<Reaper>& reapers;
+        const Cities& cities;
         Texture2D map;
         Vec3d ship;
         float shipSpeed, floor; // `floor` is how far below the ship the ground is.
@@ -40,7 +41,7 @@ public:
     }
 
 private:
-    static constexpr Color BRIGHT{143, 244, 219, 225}, ENEMY{255, 48, 40, 255}, RESCUE{70, 255, 170, 255}, PANEL{5, 15, 24, 165};
+    static constexpr Color BRIGHT{143, 244, 219, 225}, ENEMY{255, 48, 40, 255}, RESCUE{70, 255, 170, 255}, CITY{255, 226, 160, 255}, PANEL{5, 15, 24, 165};
     static constexpr int PLANET_WIDTH = 320, NEARBY_SIZE = 190;
     static constexpr double NEARBY_REACH = 12000; // Metres from the ship to the edge of the second map.
     float scale = 1, messageTime = 0;
@@ -115,6 +116,7 @@ private:
                 centred("TAKING ON BOARD", y - 28, 18, RESCUE);
             } else if (away < 1500) centred(s.shipSpeed > WorldObjects::PICKUP_SPEED ? TextFormat("SLOW DOWN BELOW %.0f m/s TO RESCUE", WorldObjects::PICKUP_SPEED) : "FLY CLOSE TO THE POD", height / 3, 18, RESCUE);
         }
+        for (const City& c : s.cities.all()) if (const double away = length(c.middle() - s.ship); away > c.radius * 1.3 && away < c.radius * 4 + 14000) mark(s, c.place(0, 0, c.highest + 60), CITY, (c.name + "  ").c_str(), false);
         for (const Reaper& r : s.reapers) if (const double away = length(r.place - s.ship); away > 350 && away < 9000) mark(s, r.place, ENEMY, "REAPER  ", false);
     }
 
@@ -153,7 +155,8 @@ private:
             rlVertex2f(float(left) + x * float(w), float(top) + y * float(h));
         });
         const auto at = [&](Vec3d place) { const Vector2 p = onMap(place); return Vector2{float(left) + p.x * float(w), float(top) + p.y * float(h)}; };
-        for (const Storm& storm : s.weather.storms()) if (storm.strength() > 0.3f) DrawCircleV(at(s.weather.fromClouds(storm.middle)), storm.radius * 0.6f / 524288 * float(w), {225, 228, 240, 150});
+        for (const Storm& storm : s.weather.storms()) if (storm.strength() > 0.3f) DrawCircleV(at(s.weather.fromClouds(storm.middle)), storm.radius * 0.6f / float(4 * FACE_SIZE) * float(w), {225, 228, 240, 150});
+        for (const City& c : s.cities.all()) if (c.radius > 1300) DrawRectangleV(Vector2Subtract(at(c.up), {1.5f, 1.5f}), {3, 3}, CITY);
         for (const Survivor& v : s.objects.survivors()) dot2(at(v.place), 1.8f, RESCUE);
         arrow(at(s.ship), s.flight.heading() * DEG2RAD);
         for (const Reaper& r : s.reapers) dot2(at(r.place), 2.2f, ENEMY);
@@ -187,6 +190,10 @@ private:
         for (const Storm& storm : s.weather.storms()) if (storm.strength() > 0.3f) {
             const Vec3d off = s.weather.fromClouds(storm.middle) * PLANET_RADIUS - up * PLANET_RADIUS;
             if (length(off) < 40000) DrawCircleGradient({middleX + float(dot(off, right) / NEARBY_REACH) * half, middleY - float(dot(off, ahead) / NEARBY_REACH) * half}, float(storm.radius * 0.75 / NEARBY_REACH) * half, {225, 228, 240, 190}, {190, 196, 215, 50});
+        }
+        for (const City& c : s.cities.all()) {
+            const Vec3d off = c.middle() - s.ship;
+            if (length(off) < 2.2 * NEARBY_REACH) DrawCircleLinesV({middleX + float(dot(off, right) / NEARBY_REACH) * half, middleY - float(dot(off, ahead) / NEARBY_REACH) * half}, float(c.radius / NEARBY_REACH) * half, CITY);
         }
         EndScissorMode();
         for (const Survivor& v : s.objects.survivors()) show(v.place, 3, RESCUE, &v == s.objects.nearestSurvivor(s.ship));

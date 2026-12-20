@@ -78,14 +78,22 @@ Vec3d WeatherSystem::toClouds(Vec3d d) const { return turn(d, -angle); }
 
 WeatherSystem::WeatherSystem(uint32_t seed, Vec3d start, Vec3d heading) : random(seed + 909) {
     const Vec3d up = normalize(start), side = cross(heading, up);
-    all.push_back({normalize(up + (heading * 15500 + side * 7500) * (1 / PLANET_RADIUS)), 9500, 1.0f, 300, 1500});
+    all.push_back({normalize(up + (heading * 19000 + side * 9000) * (1 / PLANET_RADIUS)), 11500, 1.0f, 300, 1500});
     std::uniform_real_distribution<float> part(0, 1);
     while (int(all.size()) < STORMS) {
         Storm s = newStorm();
-        if (dot(s.middle, up) > std::cos(21000 / PLANET_RADIUS)) continue; // Fair weather at the start.
+        if (dot(s.middle, up) > std::cos(27000 / PLANET_RADIUS)) continue; // Fair weather at the start.
         s.age = part(random) * s.life;
         all.push_back(s);
     }
+    for (int tries = 0; int(whirls.size()) < CYCLONES && tries < 4000; ++tries) { // Away from the equator, where they cannot turn, and from each other.
+        const double y = part(random) * 1.7 - 0.85, a = part(random) * 2 * PI, ring = std::sqrt(1 - y * y);
+        const Vec3d d{ring * std::sin(a), y, ring * std::cos(a)};
+        bool free = std::fabs(y) > 0.22 && dot(d, up) < std::cos(60000 / PLANET_RADIUS);
+        for (const Vector4& w : whirls) free = free && dot(Vec3d{w.x, w.y, w.z}, d) < std::cos(85000 / PLANET_RADIUS);
+        if (free) whirls.push_back({float(d.x), float(d.y), float(d.z), (y > 0 ? 1.0f : -1.0f) * (30000 + 28000 * part(random))});
+    }
+    whirls.resize(CYCLONES, {0, 1, 0, 1});
 }
 
 Storm WeatherSystem::newStorm() {
@@ -95,10 +103,10 @@ Storm WeatherSystem::newStorm() {
         const double y = part(random) * 1.8 - 0.9, a = part(random) * 2 * PI, ring = std::sqrt(1 - y * y);
         d = {ring * std::sin(a), y, ring * std::cos(a)};
         bool free = true;
-        for (const Storm& s : all) free = free && dot(s.middle, d) < std::cos(17000 / PLANET_RADIUS);
+        for (const Storm& s : all) free = free && dot(s.middle, d) < std::cos(29000 / PLANET_RADIUS);
         if (free) break;
     }
-    return {d, 5000 + 7000 * part(random), 0.62f + 0.38f * part(random), 0, 420 + 700 * part(random)};
+    return {d, 7000 + 10000 * part(random), 0.62f + 0.38f * part(random), 0, 420 + 700 * part(random)};
 }
 
 void WeatherSystem::update(const TerrainSystem& terrain, Vec3d viewer, float dt) {
@@ -108,12 +116,12 @@ void WeatherSystem::update(const TerrainSystem& terrain, Vec3d viewer, float dt)
     for (Storm& s : all) {
         if ((s.age += dt) >= s.life) { s = newStorm(); continue; }
         const Vec3d middle = fromClouds(s.middle);
-        if (s.strength() < 0.5f || flashes.size() >= 6 || length(middle * PLANET_RADIUS - viewer) > 70000 || part(random) > 0.30f * s.strength() * dt) continue;
+        if (s.strength() < 0.5f || flashes.size() >= 6 || length(middle * PLANET_RADIUS - viewer) > 300000 || part(random) > 0.30f * s.strength() * dt) continue;
         const LocalFrame f = LocalFrame::at(middle, northAt(middle));
         const double a = part(random) * 2 * PI, far = s.radius * 0.45 * std::sqrt(part(random));
         const Vec3d up = normalize(middle + (f.x * std::sin(a) + f.z * std::cos(a)) * (far / PLANET_RADIUS));
         const bool strikes = part(random) < 0.5f;
-        flashes.push_back({up * (PLANET_RADIUS + (strikes ? 3300 : 4100 + 4500 * part(random))), up * (PLANET_RADIUS + terrain.heightAt(up)), strikes, 0, random()});
+        flashes.push_back({up * (PLANET_RADIUS + (strikes ? 4500 : 5300 + 4500 * part(random))), up * (PLANET_RADIUS + terrain.heightAt(up)), strikes, 0, random()});
     }
     for (Lightning& l : flashes) l.age += dt;
     std::erase_if(flashes, [](const Lightning& l) { return l.age > FLASH_TIME; });
@@ -125,7 +133,7 @@ double WeatherSystem::stormAt(Vec3d place) const {
     for (const Storm& s : all) most = std::max(most, s.strength() * smooth(1, 0.25, length(d - s.middle) * PLANET_RADIUS / s.radius));
     return most;
 }
-float WeatherSystem::rainAt(Vec3d place) const { return float(smooth(0.36, 0.66, stormAt(place)) * smooth(3700, 2900, altitudeOf(place))); }
+float WeatherSystem::rainAt(Vec3d place) const { return float(smooth(0.36, 0.66, stormAt(place)) * smooth(4900, 4100, altitudeOf(place))); }
 
 RainRenderer::RainRenderer() : drops(DROP_VERTEX_SHADER, DROP_FRAGMENT_SHADER, "rain"), bolt(BOLT_VERTEX_SHADER, BOLT_FRAGMENT_SHADER, "lightning") {}
 
@@ -136,7 +144,7 @@ void RainRenderer::draw(const WeatherSystem& weather, const SceneView& view, con
     glDisable(GL_CULL_FACE);
     const Vec3d up = normalize(view.eye);
     if (const float rain = weather.rainAt(view.eye); rain > 0.01f) {
-        const bool snow = std::fabs(up.y) > 0.82 || altitudeOf(view.eye) > 1900;
+        const bool snow = std::fabs(up.y) > 0.82 || altitudeOf(view.eye) > 2600;
         const Vec3d fall = up * (snow ? -2.5 : -11.0) + cross(northAt(view.eye), up) * -4.0;
         fallen = fallen + fall * dt;
         const auto wrapped = [](double x) { return float(x - std::floor(x / BOX) * BOX); };

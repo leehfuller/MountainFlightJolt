@@ -45,7 +45,8 @@ vec3 treeTint(int kind, float heat, float vary, float autumn) {
     vec3 bush = mix(vec3(0.110, 0.130, 0.055), vec3(0.220, 0.210, 0.100), vary);
     float pick = fract(vary * 5.3); // Red, orange and gold leaves.
     vec3 fall = pick < 0.35 ? vec3(0.34, 0.055, 0.025) : pick < 0.7 ? vec3(0.42, 0.155, 0.025) : vec3(0.46, 0.29, 0.045);
-    broad = mix(broad, fall * (0.75 + 0.5 * vary), autumn * step(0.12, fract(vary * 11.0)));
+    broad = mix(broad, fall * (0.75 + 0.5 * vary), max(autumn, 0.0) * step(0.12, fract(vary * 11.0)));
+    broad = mix(broad, mix(vec3(0.62, 0.22, 0.32), vec3(0.78, 0.52, 0.58), pick) * (0.8 + 0.4 * vary), max(-autumn, 0.0) * step(0.15, fract(vary * 11.0))); // Below 0 they are in blossom. 
     if (kind >= 5) return kind == 5 ? mix(vec3(0.105, 0.125, 0.040), vec3(0.185, 0.185, 0.070), vary) : vec3(0.115, 0.165, 0.075);
     return kind == 1 ? conifer : kind == 2 ? broad : kind == 3 ? palm : bush;
 }
@@ -155,11 +156,7 @@ float shadowOfThings() {
     return light;
 }
 float shadowOfClouds(float h) {
-    if (sunHere.y < 0.02) return 1.0;
-    float high = max(3400.0, h); // The storms themselves are dealt with in underClouds().
-    vec3 q = drifted(planetUp * (PLANET + h) + toPlanet * sunDir * (high - h) / max(sunHere.y, 0.15)); vec4 w = weatherAt(q);
-    float base, top; cloudLimits(w, base, top);
-    return 1.0 - 0.74 * cloudDensity(q, max(base + 260.0, high), w, 1.5) * smoothstep(top, base, h);
+    return cloudShade(planetUp, h, sunHere.y);
 }
 
 )" R"(
@@ -208,7 +205,7 @@ vec4 sea(float depth, float heat, float dist, vec4 surface, vec4 region, out vec
     // Sand shows through shallow water, and dark mud in lakes and swamps.
     vec3 bed = mix(vec3(0.62, 0.56, 0.42), vec3(0.085, 0.095, 0.060), smoothstep(0.05, 0.4, region.a)) * exp(-depth * (LOSS_ABOVE * 1.15 + WATER_DIM));
     vec3 tint = mix(seaTint, mix(vec3(0.010, 0.045, 0.075), vec3(0.012, 0.095, 0.105), smoothstep(0.4, 0.75, heat)), smoothstep(4500.0, 30000.0, dist));
-    tint = murky(tint, region);
+    tint = murky(tint, region) * mix(1.0, 0.34, outInSpace()); // Deep blue from orbit.
     body = (bed + tint * 1.6 * (1.0 - exp(-depth * LOSS_ABOVE * 1.15))) * (skyTint * 0.75 + sunTint * 0.36 * surface.z);
     float fresnel = min(0.02 + 0.98 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 5.0), 0.75);
     vec3 up = reflect(-view, n);
@@ -272,6 +269,90 @@ float treeShadow(vec2 metres) {
 }
 
 )" R"(
+vec3 mirrored(vec3 n, float sunlight) { // The sky in still water.
+    vec3 up = reflect(-normalize(viewLevel), n); float flat_ = pow(1.0 - clamp(normalize(viewLevel).y, 0.0, 1.0), 3.0);
+    return skyTint * mix(vec3(1.97, 1.70, 1.32), vec3(0.44, 0.75, 0.92), clamp(up.y * 1.6, 0.0, 1.0)) * (0.18 + 0.75 * flat_) + sunTint * sunlight * 2.0 * pow(max(dot(up, sunHere), 0.0), 300.0) + vec3(0.02, 0.03, 0.02) * skyTint;
+}
+// Fields of 128 m, cut into strips with their own crops, with hedges and tracks between them.
+void farmland(float h, float flatness, vec4 soilNear, vec4 soilFar, vec4 blade, float amount, inout vec3 color, inout vec3 bump) {
+    if (amount <= 0.0) return;
+    vec2 m = flatPos.xz, g = m / 128.0; ivec2 cell = ivec2(floor(g)); vec2 f = fract(g);
+    float r = hash1(cell, 811u); if (r > 0.5) f = f.yx; float strips = 2.0 + floor(fract(r * 7.0) * 3.0), along = f.x * strips, pick = hash1(cell * 8 + ivec2(int(along), 3), 821u), px = max(fwidth(m.x), fwidth(m.y));
+    vec3 crop = pick < 0.26 ? vec3(0.40, 0.31, 0.13) : pick < 0.48 ? vec3(0.12, 0.185, 0.045) : pick < 0.56 ? vec3(0.52, 0.43, 0.05) : pick < 0.70 ? vec3(0.21, 0.150, 0.10) : pick < 0.74 ? vec3(0.23, 0.16, 0.33) : pick < 0.90 ? vec3(0.17, 0.23, 0.075) : vec3(0.31, 0.27, 0.15);
+    float width = 128.0 / strips, row = fract(along) * width, rows = 0.5 + 0.5 * cos(row * 6.2831853 / 2.6); rows = mix(rows, 0.5, smoothstep(0.5, 1.5, px));
+    crop *= (0.62 + 0.45 * rows) * (0.75 + 0.5 * soilFar.b) * (0.8 + 0.5 * blade.b);
+    float edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)) * 128.0, strip = min(fract(along), 1.0 - fract(along)) * width;
+    crop = mix(crop, vec3(0.10, 0.12, 0.04) * (0.6 + blade.b), smoothstep(1.4 + px, 0.6, strip)); // Grass between the strips.
+    float hedge = hash1(cell, 831u); vec3 rim = hedge < 0.55 ? vec3(0.045, 0.075, 0.025) * (0.5 + soilNear.b * 1.4) : vec3(0.30, 0.25, 0.18) * (0.7 + 0.5 * soilNear.b);
+    crop = mix(crop, rim, smoothstep(4.0 + px, 2.8, edge));
+    color = mix(color, crop, amount); bump = mix(bump, vec3(0.0, 0.0, 0.0) + flatBump(blade) * 0.35 + flatBump(soilNear) * 0.2, amount);
+}
+// Rice in every state of growth on the steps of a hillside, some of them under water.
+void paddies(float h, float flatness, vec4 soilNear, vec4 blade, float amount, vec3 n, inout vec3 color, inout vec3 bump, inout vec3 shine) {
+    float level = (h - 2.5) / 7.0, id = floor(level + 0.12); vec2 m = flatPos.xz; ivec2 plot = ivec2(floor(m / 128.0));
+    float pick = hash1(ivec2(int(id) & 1023, plot.x * 3 + plot.y * 5), 841u), flat_ = smoothstep(0.90, 0.965, flatness);
+    vec3 rice = pick < 0.45 ? vec3(0.14, 0.24, 0.045) : pick < 0.75 ? vec3(0.24, 0.31, 0.07) : vec3(0.50, 0.42, 0.13);
+    rice *= (0.6 + 0.7 * blade.b) * (0.8 + 0.4 * soilNear.b); vec3 bank = mix(vec3(0.16, 0.12, 0.08), vec3(0.10, 0.16, 0.04), 0.55) * (0.6 + 0.8 * soilNear.b);
+    color = mix(color, mix(bank, rice, flat_), amount); bump = mix(bump, flatBump(blade) * 0.5 * flat_, amount);
+    shine = vec3(amount * flat_ * step(fract(pick * 9.0), 0.42) * 0.85);
+}
+// Pools of hot water, ringed by the colours of what lives at each temperature.
+void springs(float ring, float flatness, vec4 soilNear, vec4 soilFar, float rock, float amount, inout vec3 color, inout vec3 bump, inout vec3 shine) {
+    float d = (1.0 - ring) * 3.0 + (soilFar.b - 0.4) * 0.35 + (soilNear.b - 0.4) * 0.10;
+    vec3 crust = mix(vec3(0.62, 0.58, 0.52), vec3(0.80, 0.77, 0.71), soilNear.b) * (0.75 + 0.5 * soilFar.b); crust = mix(crust, vec3(0.62, 0.42, 0.24), 0.5 * smoothstep(0.45, 0.65, soilFar.a));
+    vec3 pool = mix(vec3(0.010, 0.085, 0.24), vec3(0.04, 0.42, 0.50), smoothstep(0.25, 0.72, d));
+    pool = mix(pool, vec3(0.20, 0.46, 0.20), smoothstep(0.74, 0.90, d)); pool = mix(pool, vec3(0.70, 0.52, 0.08), smoothstep(0.90, 1.05, d)); pool = mix(pool, vec3(0.62, 0.22, 0.05), smoothstep(1.10, 1.35, d));
+    pool = mix(pool, vec3(0.34, 0.15, 0.08), smoothstep(1.40, 1.8, d));
+    color = mix(color, mix(pool, crust, smoothstep(1.75, 2.35, d + 0.25 * (rock - 0.5))), amount * smoothstep(0.75, 0.88, flatness)); bump = mix(bump, flatBump(soilNear) * 0.35, amount);
+    shine = vec3(amount * smoothstep(1.02, 0.9, d) * 0.45);
+}
+)" CITY_GLSL_LAYOUT CITY_GLSL_SHADOW R"(
+// Streets and squares. `far` is the share of town on the map, for where the streets are too small to see. Returns how much of the
+// ground is covered, and the light of the street lamps.
+uniform vec3 cityAt;
+uniform mat3 cityAxes;
+float city(float h, float far, vec4 soilNear, vec4 soilFar, float wide, inout vec3 color, inout vec3 bump, out vec3 glow) {
+    float night = smoothstep(0.10, -0.08, sunHere.y); glow = vec3(0.0);
+    vec3 plain = vec3(0.155, 0.150, 0.145) * (0.6 + 0.6 * soilFar.b + 0.4 * wide);
+    vec3 off = worldPos - cityAt; vec2 q = vec2(dot(off, cityAxes[0]), dot(off, cityAxes[2])); float px = max(length(dFdx(q)), length(dFdy(q)));
+    float blur = cityOn > 0.5 && max(abs(q.x), abs(q.y)) < 4096.0 ? smoothstep(14.0, 60.0, px) : 1.0, cover = far * 0.85;
+    vec3 street = plain; vec3 lamps = vec3(1.0, 0.60, 0.26) * 0.90 * far;
+    if (blur < 1.0) {
+        Streets s = streetsAt(q); vec2 on = vec2(s.there) * smoothstep(vec2(0.5 * px + 0.05), vec2(-0.5 * px - 0.05), s.away), walk = vec2(s.there) * smoothstep(vec2(0.5 * px + 0.1), vec2(-0.5 * px - 0.1), s.away - PAVEMENT);
+        float road = max(on.x, on.y), path = max(walk.x, walk.y), here = 0.0;
+        vec3 ground = color;
+        if (s.kind == 2.0) { vec2 t = abs(fract(q / 6.0) - 0.5); ground = vec3(0.34, 0.31, 0.27) * (0.8 + 0.25 * step(0.25, abs(t.x - t.y)) * (1.0 - smoothstep(1.0, 3.0, px))) * (0.75 + 0.5 * soilFar.b); here = 1.0; }
+        else if (s.kind == 3.0) { ground = vec3(0.22, 0.215, 0.21) * (0.75 + 0.5 * soilFar.b); here = 1.0; }
+        else if (s.kind == 4.0) { ground = vec3(0.19, 0.18, 0.165) * (0.7 + 0.6 * soilFar.b); here = 1.0; }
+        else if (s.kind == 6.0) { ground = vec3(0.16, 0.155, 0.15) * (0.6 + 0.8 * soilFar.b); here = 1.0; }
+        else if (s.kind == 1.0) { float loop_ = abs(length(q - (floor(q / BLOCK) + 0.5) * BLOCK) - 26.0); here = smoothstep(2.4 + px, 1.8, loop_); ground = mix(color, vec3(0.40, 0.34, 0.25), here); }
+        // Joints in the pavement, asphalt with patches, and painted lines.
+        vec2 joint = abs(fract(q / 1.5) - 0.5); vec3 slabs = vec3(0.27, 0.26, 0.25) * (0.82 + 0.3 * soilNear.b) * (1.0 - 0.25 * step(0.47, max(joint.x, joint.y)) * (1.0 - smoothstep(0.1, 0.4, px)));
+        vec3 tar = vec3(0.050, 0.051, 0.055) * (0.75 + 0.35 * soilNear.b + 0.45 * soilFar.b);
+        float seen = 1.0 - smoothstep(0.5, 1.6, px), marks = 0.0;
+        for (int i = 0; i < 2; ++i) { // Along both directions.
+            float a = i == 0 ? s.side.x : s.side.y, t = i == 0 ? q.y : q.x, other = i == 0 ? (s.there.y ? s.away.y : 99.0) : (s.there.x ? s.away.x : 99.0), half_ = i == 0 ? s.wide.x : s.wide.y, mine = i == 0 ? on.x : on.y;
+            if (mine < 0.5) continue;
+            float line = 0.0, soft = max(px, 0.04), dash = step(fract(t / 9.0), 0.45);
+            if (half_ > 10.0) { line = smoothstep(0.14 + soft, 0.14, abs(abs(a) - 0.35)); line = max(line, dash * smoothstep(0.10 + soft, 0.10, abs(mod(abs(a), 3.9)) < 1.9 && abs(a) > 3.0 ? mod(abs(a), 3.9) : 9.0)); } else line = dash * smoothstep(0.10 + soft, 0.10, abs(a));
+            if (other < 5.5) line = other > 1.0 && other < 4.6 ? step(fract(a / 1.3), 0.5) : 0.0; // Nothing on crossings but the way for walkers.
+            marks = max(marks, line * 0.85);
+        }
+        tar = mix(tar, vec3(0.55), marks * seen);
+        street = mix(mix(ground, slabs, path), tar, road); here = max(here, path);
+        // Pools of light below the lamps at the kerb.
+        float pool = 0.0;
+        if (night > 0.0) {
+            if (s.there.x) pool += exp(-(pow((fract(q.y / 32.0) - 0.5) * 32.0, 2.0) + s.away.x * s.away.x) / 70.0);
+            if (s.there.y) pool += exp(-(pow((fract(q.x / 32.0) - 0.5) * 32.0, 2.0) + s.away.y * s.away.y) / 70.0);
+        }
+        lamps = mix(vec3(1.0, 0.62, 0.30), vec3(0.85, 0.92, 1.0), step(0.6, s.block.g)) * (pool * 2.6 + 0.35 * here * (0.3 + s.block.g));
+        street = mix(street, plain, blur); lamps = mix(lamps, vec3(1.0, 0.60, 0.26) * 0.90 * far, blur); cover = mix(here, cover, blur);
+    }
+    glow = lamps * night; color = mix(color, street, cover); bump = mix(bump, flatBump(soilNear) * 0.10, cover);
+    return cover;
+}
+)" R"(
 vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 feature) {
     vec2 m = flatPos.xz;
     vec3 n = unpackNormal(surface.xy);
@@ -289,7 +370,8 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     soilFar.b = 0.4 + (soilFar.b - 0.4) * 1.4; // Two sizes hide the repetition, but have less contrast.
     vec4 blade = texture(grassMap, tiled(m, 6553.0)), bladeWide = texture(grassMap, tiled(m.yx, 1300.0));
     float wide = texture(soilMap, tiled(m, 21.0)).a, middle = 0.47 + (texture(soilMap, tiled(m, 170.0)).a - 0.47) * 0.45 + (texture(soilMap, tiled(turned(m), 31.0)).a - 0.47) * 0.85;
-    vec4 plants = texture(coverMap, coverUV(tilePos)); feature.r = plants.g;
+    vec4 plants = texture(coverMap, coverUV(tilePos)), wild = wildAt(planetUp); float blossom = feature.r; feature.r = wild.b > 0.3 ? 0.0 : plants.g;
+    feature.a = max(feature.a, smoothstep(0.2, 0.5, wild.g)); vec2 settled = settledAt(planetUp);
 
     float heat = climate.r - h * LAPSE;
     float vary = (middle - 0.47) + (soilFar.b - 0.4) * 0.5;
@@ -351,7 +433,7 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     float rocky = 1.0 - smoothstep(0.70, 0.79, flatness + edge);
     color = mix(color, rockColor, rocky); bump = mix(bump, rockBump, rocky);
     int kind = heat < 0.44 ? 1 : 2;
-    vec3 canopyColor = mix(treeTint(1, heat, tree.a, 0.0), treeTint(2, heat, tree.a, feature.g), smoothstep(0.38, 0.50, heat)) * (0.45 + 0.75 * tree.b);
+    vec3 canopyColor = mix(treeTint(1, heat, tree.a, 0.0), treeTint(2, heat, tree.a, feature.g - blossom), smoothstep(0.38, 0.50, heat)) * (0.45 + 0.75 * tree.b);
     color = mix(color, canopyColor, canopy); bump = mix(bump, flatBump(tree) * 1.2, canopy);
     color *= mix(0.55, 1.0, smoothstep(0.4, 1.8, h)); // Wet sand at the water's edge.
 
@@ -359,11 +441,19 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     snow *= 1.0 - 0.45 * canopy;
     color = mix(color, vec3(0.80, 0.84, 0.90), snow); bump = mix(bump, flatBump(soilNear) * 0.12 + rockBump * 0.10, snow);
 
+    vec3 shine = vec3(0.0);
+    if (settled.g > 0.3 && plants.a < 0.5) farmland(h, flatness, soilNear, soilFar, blade, smoothstep(0.35, 0.55, settled.g + 0.1 * vary) * smoothstep(0.90, 0.95, flatness) * smoothstep(2.0, 4.0, h), color, bump);
+    if (wild.r > 0.3) paddies(h, flatness, soilNear, blade, smoothstep(0.35, 0.6, wild.r) * smoothstep(3.0, 5.0, h), n, color, bump, shine);
+    if (wild.b > 0.3) springs(plants.g, flatness, soilNear, soilFar, rock.x, smoothstep(0.35, 0.6, wild.b + 0.2 * vary), color, bump, shine);
+    vec3 glow = vec3(0.0); float town = city(h, settled.r, soilNear, soilFar, wide, color, bump, glow);
+    shadow = min(mix(shadow, 1.0, town * 0.5), shadowOfCity(worldPos));
+
     vec3 bumped = normalize(n + bump);
     float cavity = mix(mix(1.0, 0.62 + 0.76 * rock.x, rocky), 0.75 + 0.5 * tree.b, canopy);
     float shade = open * mix(cavity, 1.0, snow);
     float direct = clamp(dot(bumped, sunHere), 0.0, 1.0) * sunlight * shadow;
-    color *= lightOn(bumped, sunHere, direct, shade * (0.55 + 0.45 * shadow));
+    color *= lightOn(bumped, sunHere, direct, shade * (0.55 + 0.45 * shadow)) + glow;
+    if (shine.r > 0.0) color = mix(color, mirrored(normalize(n + flatBump(texture(waterMap, tiled(m + time * vec2(0.6, 0.4), 4096.0))) * 0.04), sunlight * shadow), shine.r);
     if (feature.r > 0.02) { // Lava: dark plates drifting on a glowing melt, with a hot edge on the rock beside it.
         float drift = time * 0.6;
         vec4 plates = texture(treeMap, tiled(m + vec2(drift, -drift * 0.6), 190.0)), finer = texture(treeMap, tiled(turned(m) + vec2(-drift, drift), 420.0));
@@ -533,7 +623,7 @@ void main() {
     vec4 surface = textureLod(surfaceMap, surfaceUV(m, tileSize), 0.0);
     float heat = climateAt(planetUp).r - h * LAPSE;
     site = vec4(surface.z, surface.w, heat, r.x);
-    autumn = wet ? 0.0 : featureAt(planetUp).g;
+    vec2 woods = featureAt(planetUp).rg; autumn = wet ? 0.0 : woods.g - woods.r;
     if (wet) site.z = -h;
     sunLevel = transpose(level) * sunDir; lightPlace(base, sunLevel); sunShine = sunTint; skyShine = skyTint;
     look = vec4(vertexColor.r, vertexColor.a, tall, smoothstep(0.26, 0.17, heat));
@@ -590,7 +680,9 @@ void main() {
 // ---------------------------------------------------------------------------------------------
 // Grass: one tuft per half metre close to the viewer
 // ---------------------------------------------------------------------------------------------
-static const char* const GRASS_VERTEX_SHADER = WORLD_GLSL_COMMON SCENE_GLSL TERRAIN_GLSL_DRAW R"(
+static const char* const GRASS_VERTEX_SHADER = WORLD_GLSL_COMMON SCENE_GLSL TERRAIN_GLSL_DRAW CITY_GLSL_LAYOUT R"(
+uniform vec3 cityAt;
+uniform mat3 cityAxes;
 in vec3 vertexPosition;       // x, height along the blade 0 to 1, z
 in vec2 vertexTexCoord;       // Random values for this blade.
 uniform ivec2 squareCell;     // First tuft of a square of the tile.
@@ -612,6 +704,7 @@ void main() {
     float d = length(base);
     float tall = 1.0 - smoothstep(grassRange * 0.55, grassRange, d);
     if (tall <= 0.0 || plants.b * 1.25 < r2.x + 0.15) return;
+    if (cityOn > 0.5) { vec3 off = base - cityAt; if (paved(streetsAt(vec2(dot(off, cityAxes[0]), dot(off, cityAxes[2])))) > 0.5) return; }
 
     vec4 climate = climateAt(planetUp);
     float clump = wrapNoise(metres / 4.0, 8192, 621u), field = wrapNoise(metres / 32.0, 1024, 622u);

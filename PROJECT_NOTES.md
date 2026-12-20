@@ -24,6 +24,18 @@ Splashes, spray and bubbles keep no state per drop: the vertex shader works out 
 
 All noise is sampled in 3D at the place on the planet, so neighbouring tiles and faces agree. `heightAt` uses the finest tile there is, and `roughHeightAt` works everywhere but leaves out small shapes.
 
+Rare landscapes come from two more cube maps: `featureMap` (blossom woods, autumn woods, salt flats, painted hills) and `wildMap` (rice terraces, stone forests, hot springs, fjords). Their shapes are in `world()` in `LAND_SHADER`, and their colours in `land()` in `terrain_shaders.h`.
+
+## Cities
+
+`TerrainSystem::settle` makes the rough heights first, lets `Cities::choose` pick sites from them, makes a 32 m height plan of each site, and lets `Cities::build` fill it on all processor cores. Then the rough heights are made again with the levelled ground.
+
+A city is a grid of 64 x 64 blocks of 128 m on the plane that touches the planet at street level. `City::local` and `City::place` convert. The block map texture says what each block is. `CITY_GLSL_LAYOUT` reads it, so the painted streets, the trees along them and the buildings always agree. If a street width changes there, change it in `cities.cpp` too.
+
+`CityPart` goes to the graphics card as it is. `PART_GLSL` in `city_renderer.cpp` and `makeDistrict` in `physics_world.cpp` must place it alike. Buildings become solid in districts of 512 m, at most three per frame. `TerrainSystem::clearAt` includes the roofs; the Reapers fly by it.
+
+The sun does not move, so the shadows of a city are drawn once, when it becomes the nearest one. `CityRenderer::clear` must be called before a world is deleted.
+
 ## Weather
 
 `WeatherSystem` keeps the storms as directions that turn with the wind. `AtmosphereRenderer::setWeather` draws them, together with slowly changing noise, into a cube map: cover, height, storm and base of the clouds. One face is renewed per frame. The map itself is not moved; places are turned against the wind by `drifted` before they are looked up.
@@ -52,4 +64,4 @@ What stands on a tile follows from the tile's place and the seed, so it is the s
 
 ## New worlds
 
-`World` in `main.cpp` owns everything that belongs to one world. `Game::newWorld` makes one with a random seed, at the start of the game and again for Tab, which first deletes the old one. The log shows the seed (`LOADING: World ...`). `findStart` looks for a sunny place with a clear way ahead, high ground in view, and both land and sea.
+`World` in `main.cpp` owns everything that belongs to one world. `Game::newWorld` makes one with a random seed, at the start of the game and again for Tab, which first deletes the old one. The log shows the seed (`LOADING: World ...`). `findStart` prefers a place some 8 km from a large city by daylight, flying towards it, and otherwise looks for a sunny place with a clear way ahead, high ground in view, and both land and sea.
