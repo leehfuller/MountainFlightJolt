@@ -88,14 +88,14 @@ float cloudDensity(vec3 q, float h, vec4 w, float lod) {
     float shape = textureLod(cloudNoise, s / 8200.0, lod).r, heaps = shape;
     if (top - base > 1800.0) heaps = textureLod(cloudNoise, s / 3100.0 + 0.4, lod + 1.0).r;
     if (part < 1.0) // Fair clouds get narrower towards the top.
-        d = (mix(shape, heaps, 0.42) * smoothstep(0.0, 170.0, h - base) * smoothstep(1.0, 0.30, part) - (1.0 - 0.74 * w.r + 0.20 * part)) / 0.28;
+        d = (mix(shape, heaps, 0.42) * smoothstep(0.0, min(340.0, 0.45 * (fair - base)), h - base - min(260.0, 0.25 * (fair - base)) * (1.0 - heaps)) * smoothstep(1.0, 0.30, part) - (1.0 - 0.74 * w.r + 0.20 * part)) / 0.28;
     if (w.b > 0.02) { // A storm is a tower that spreads out into an anvil where it can rise no further.
         part = (h - base) / (STORM_TOP - base);
         float b = w.b + (shape - 0.5) * 0.40 + (heaps - 0.5) * 0.42; // Great bulges on its sides.
         float tower = b - mix(0.26, 0.56, smoothstep(0.0, 0.35, part)) - 0.45 * smoothstep(0.80, 1.0, part);
         float anvil = w.b + (shape - 0.5) * 0.34 + (heaps - 0.5) * 0.10 - mix(0.75, 0.14, smoothstep(0.45, 0.78, part)) - 0.75 * smoothstep(0.78, 0.97, part);
         // Pouches hang from the bottom.
-        d = max(d, max(tower / 0.16, anvil / 0.22) * smoothstep(0.0, 170.0, h - base - 420.0 * heaps));
+        d = max(d, max(tower / 0.16, anvil / 0.22) * smoothstep(0.0, 300.0, h - base - 420.0 * heaps));
     }
     return clamp(d, 0.0, 1.0);
 }
@@ -317,16 +317,20 @@ vec3 fromFlashes(vec3 p) {
 float shift;        // Differs from pixel to pixel and from frame to frame. The history evens it out.
 float seen = 0.0, seenTotal = 1e-4; // The average distance of all that is seen.
 void see(float dist, float cover) { seen += dist * cover; seenTotal += cover; }
+float cloudsAt = 0.0, rainFrom = 0.0; // How far away the clouds and the rain of this pixel are.
 float limit;        // What is further away than this is hidden.
 vec3 sunCloud;      // The sun as the clouds see it.
 float heightOf(float mu, float t) { return sqrt(camRadius * camRadius + 2.0 * camRadius * mu * t + t * t) - PLANET; }
 
 vec4 drawClouds(vec2 pixel, vec3 dir) {
-    float mu = dot(camUp, dir), a0, a1, b0, b1, start, end, ground = groundAhead(dir, PLANET);
+    float mu = dot(camUp, dir), a0, a1, b0, b1, start, end, gap = 1e9, ground = groundAhead(dir, PLANET);
     shell(dir, PLANET + CLOUD_HIGH, a0, a1); shell(dir, PLANET + CLOUD_LOW, b0, b1);
     if (a1 < 0.0) return vec4(0.0);
     if (camRadius < PLANET + CLOUD_LOW) { if (ground > 0.0) return vec4(0.0); start = b1; end = a1; }
-    else { start = max(a0, 0.0); end = b0 > 0.0 && b1 > b0 ? b0 : a1; }
+    else { // Near the horizon a ray can dip below the clouds, miss the ground, and meet the clouds beyond.
+        start = max(a0, 0.0); end = a1;
+        if (b0 > 0.0 && b1 > b0) { if (ground > 0.0) end = b0; else gap = b0; }
+    }
     end = min(end, min(limit, start + 75000.0));
     if (end <= start || start > 260000.0) return vec4(0.0);
 
@@ -335,7 +339,8 @@ vec4 drawClouds(vec2 pixel, vec3 dir) {
     float through = 1.0, middle = 0.0, weight = 0.0, t = start + 2.2 * clamp(24.0 + start * 0.0150, 24.0, 950.0) * fract(shift * 13.0), first = shift, skipped = 0.0; int careful = 0; bool flash = false;
     for (int i = 0; i < 6; ++i) flash = flash || flashes[i].w > 0.0;
     for (int i = 0; i < 160 && t < end && through > 0.02; ++i) {
-        float len = clamp(24.0 + t * 0.0150, 24.0, 950.0);
+        if (t > gap) { t = max(t, b1 + 400.0 * fract(shift * 13.0)); gap = 1e9; skipped = 0.0; if (t >= end) break; }
+        float len = clamp(24.0 + t * 0.0150, 24.0, 950.0) * (1.0 + 0.02 * max(float(i) - 90.0, 0.0)); // Longer at last, to get to the horizon.
         float at = t + len * first, h = heightOf(mu, at), base, top;
         vec3 q = q0 + along * at;
         vec4 w = weatherAt(q);
@@ -370,7 +375,7 @@ vec4 drawClouds(vec2 pixel, vec3 dir) {
         light += through * (1.0 - left) * bright; middle += through * (1.0 - left) * at; weight += through * (1.0 - left);
         through *= left; t += len;
     }
-    see(middle, 1.0); seenTotal += weight - 1.0;
+    cloudsAt = middle / max(weight, 1e-4); see(middle, 1.0); seenTotal += weight - 1.0;
     return layer(pixel, dir, light, weight, weight > 0.0 ? middle / weight : 1.0);
 }
 
@@ -400,7 +405,7 @@ vec4 drawRain(vec2 pixel, vec3 dir) {
         float left = exp(-d * len);
         light += through * (1.0 - left) * bright; middle += through * (1.0 - left) * t; weight += through * (1.0 - left); through *= left;
     }
-    see(middle, 1.0); seenTotal += weight - 1.0;
+    rainFrom = middle / max(weight, 1e-4); see(middle, 1.0); seenTotal += weight - 1.0;
     return layer(pixel, dir, light, weight, weight > 0.0 ? middle / weight : 1.0);
 }
 
@@ -427,7 +432,7 @@ void main() {
     shift = fract(52.9829189 * fract(dot(grain + 5.588238 * float(frameNumber), vec2(0.06711056, 0.00583715))));
     sunCloud = drifted(toPlanet * sunDir);
     vec4 clouds = drawClouds(pixel, dir), rain = drawRain(pixel, dir), veil = drawVeil(pixel, dir);
-    result = camRadius < PLANET + CLOUD_LOW + 250.0 ? over(rain, clouds) : over(clouds, rain);
+    result = mix(over(rain, clouds), over(clouds, rain), smoothstep(1.15, 0.85, cloudsAt / max(rainFrom, 1.0))); // The nearer one in front.
     result = camRadius < PLANET + VEIL ? over(result, veil) : over(veil, result);
     distanceOut = vec4(seenTotal > 0.003 ? seen / seenTotal * 0.001 : 30.0);
 }
