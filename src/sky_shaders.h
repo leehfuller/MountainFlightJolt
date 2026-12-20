@@ -54,7 +54,7 @@ void lightAt(float r, float mu) {
 // Storm clouds take away most of the light below them. Call after lightAt().
 void underClouds(vec3 p) {
     vec3 q = camPlanet + toPlanet * p; float h = length(q) - PLANET;
-    float storm = smoothstep(0.10, 0.50, weatherAt(drifted(q)).b) * smoothstep(6500.0, 1500.0, h);
+    float storm = smoothstep(0.10, 0.50, weatherAt(drifted(q)).b) * smoothstep(8200.0, 3100.0, h);
     sunTint *= 1.0 - 0.93 * storm;
     skyTint = skyTint * mix(vec3(1.0), vec3(0.42, 0.47, 0.47), storm) + vec3(0.55, 0.62, 0.90) * lightning * (0.25 + 0.75 * storm);
 }
@@ -72,11 +72,11 @@ float airEntry(vec3 dir) { // Distance to the top of the air for a camera out in
 )"
 // How cloudy it is around a place in planet space.
 #define CLOUD_GLSL R"(
-// Where the clouds over a place begin and end, in metres above the sea. w is from weatherAt().
-const float STORM_TOP = 9300.0;
+// Where the clouds over a place begin and end, in metres above the sea. Even the lowest are above the mountains. w is from weatherAt().
+const float STORM_TOP = 11000.0;
 float fairTop(vec4 w, float base) { return base + 380.0 + 4700.0 * w.g * w.g; }
 void cloudLimits(vec4 w, out float base, out float top) {
-    base = mix(1300.0 + 900.0 * w.a, 1000.0, smoothstep(0.10, 0.40, w.b));
+    base = mix(2800.0 + 1200.0 * w.a, 2600.0, smoothstep(0.10, 0.40, w.b));
     top = w.b > 0.02 ? STORM_TOP : fairTop(w, base);
 }
 // q is from drifted(), and h is its height above the sea.
@@ -285,7 +285,7 @@ void main() {
 }
 )";
 static const char* const CLOUD_SHADER = "#version 330\n" SCENE_GLSL CLOUD_GLSL FINISH_GLSL RAY_GLSL R"(
-const float CLOUD_LOW = 1000.0, CLOUD_HIGH = 9300.0, VEIL = 10800.0;
+const float CLOUD_LOW = 2600.0, CLOUD_HIGH = 11000.0, VEIL = 12500.0;
 uniform sampler2D depthMap;
 uniform vec4 flashes[6];  // Lightning inside the clouds: middle relative to the camera, and brightness.
 uniform vec2 traced;      // Which pixel of each block of four is traced in this frame.
@@ -332,7 +332,7 @@ vec4 drawClouds(vec2 pixel, vec3 dir) {
 
     float c = dot(dir, sunDir), glow = 0.62 * phase(c, 0.75) + 0.38 * phase(c, -0.18) + 0.045;
     vec3 dirPlanet = toPlanet * dir, q0 = drifted(camPlanet), along = drifted(dirPlanet), light = vec3(0.0);
-    float through = 1.0, middle = 0.0, weight = 0.0, t = start, first = shift; bool flash = false;
+    float through = 1.0, middle = 0.0, weight = 0.0, t = start + 2.2 * clamp(24.0 + start * 0.0150, 24.0, 950.0) * fract(shift * 13.0), first = shift, skipped = 0.0; int careful = 0; bool flash = false;
     for (int i = 0; i < 6; ++i) flash = flash || flashes[i].w > 0.0;
     for (int i = 0; i < 160 && t < end && through > 0.02; ++i) {
         float len = clamp(24.0 + t * 0.0150, 24.0, 950.0);
@@ -340,7 +340,7 @@ vec4 drawClouds(vec2 pixel, vec3 dir) {
         vec3 q = q0 + along * at;
         vec4 w = weatherAt(q);
         cloudLimits(w, base, top);
-        if (h < base || h > top || w.r < 0.04) { t += len * 2.2; continue; }
+        if (h < base || h > top || w.r < 0.04) { float far = careful > 0 ? 1.0 : 2.2; --careful; skipped = len * (far - 1.0); t += len * far; continue; }
         float lod = clamp(log2(max(at * 0.0011, len * 0.18) / 64.0), 0.0, 4.0), d = cloudDensity(q, h, w, lod), creases = 1.0;
         if (d > 0.0 && lod < 2.8) { // Curls at the edges: ragged below and round above.
             float part = (h - base) / (top - base), fine = textureLod(cloudNoise, q * (1.0 - cloudTime * 5.0 / PLANET) / 1250.0, lod).g;
@@ -351,7 +351,8 @@ vec4 drawClouds(vec2 pixel, vec3 dir) {
             creases = mix(1.0, 1.28 - 0.85 * fine, smoothstep(2.8, 1.2, lod));
         }
         d *= smoothstep(0.0, 250.0, at); // No hard cut while flying through.
-        if (d <= 0.001) { t += len * 1.25; continue; }
+        if (d <= 0.001) { float far = careful > 0 ? 1.0 : 1.25; --careful; skipped = len * (far - 1.0); t += len * far; continue; }
+        if (skipped > 0.0) { t -= skipped; skipped = 0.0; careful = 4; continue; } // A long stride may have missed the edge, which would show as rings.
         float shade = 0.0, reach = 50.0 + 40.0 * fract(shift * 7.0), before = 0.0; // How much cloud lies towards the sun.
         for (int k = 0; k < 5; ++k) {
             float s = before + reach * 0.5, up = length(q + sunCloud * s) - PLANET;

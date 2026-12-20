@@ -150,7 +150,7 @@ float shadowOfThings() {
 }
 float shadowOfClouds(float h) {
     if (sunHere.y < 0.02) return 1.0;
-    float high = max(2000.0, h); // The storms themselves are dealt with in underClouds().
+    float high = max(3400.0, h); // The storms themselves are dealt with in underClouds().
     vec3 q = drifted(planetUp * (PLANET + h) + toPlanet * sunDir * (high - h) / max(sunHere.y, 0.15)); vec4 w = weatherAt(q);
     float base, top; cloudLimits(w, base, top);
     return 1.0 - 0.74 * cloudDensity(q, max(base + 260.0, high), w, 1.5) * smoothstep(top, base, h);

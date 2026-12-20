@@ -113,7 +113,7 @@ void WeatherSystem::update(const TerrainSystem& terrain, Vec3d viewer, float dt)
         const double a = part(random) * 2 * PI, far = s.radius * 0.45 * std::sqrt(part(random));
         const Vec3d up = normalize(middle + (f.x * std::sin(a) + f.z * std::cos(a)) * (far / PLANET_RADIUS));
         const bool strikes = part(random) < 0.5f;
-        flashes.push_back({up * (PLANET_RADIUS + (strikes ? 1700 : 2500 + 4500 * part(random))), up * (PLANET_RADIUS + terrain.heightAt(up)), strikes, 0, random()});
+        flashes.push_back({up * (PLANET_RADIUS + (strikes ? 3300 : 4100 + 4500 * part(random))), up * (PLANET_RADIUS + terrain.heightAt(up)), strikes, 0, random()});
     }
     for (Lightning& l : flashes) l.age += dt;
     std::erase_if(flashes, [](const Lightning& l) { return l.age > FLASH_TIME; });
@@ -125,7 +125,7 @@ double WeatherSystem::stormAt(Vec3d place) const {
     for (const Storm& s : all) most = std::max(most, s.strength() * smooth(1, 0.25, length(d - s.middle) * PLANET_RADIUS / s.radius));
     return most;
 }
-float WeatherSystem::rainAt(Vec3d place) const { return float(smooth(0.36, 0.66, stormAt(place)) * smooth(2100, 1300, altitudeOf(place))); }
+float WeatherSystem::rainAt(Vec3d place) const { return float(smooth(0.36, 0.66, stormAt(place)) * smooth(3700, 2900, altitudeOf(place))); }
 
 RainRenderer::RainRenderer() : drops(DROP_VERTEX_SHADER, DROP_FRAGMENT_SHADER, "rain"), bolt(BOLT_VERTEX_SHADER, BOLT_FRAGMENT_SHADER, "lightning") {}
 
@@ -172,9 +172,9 @@ void RainRenderer::draw(const WeatherSystem& weather, const SceneView& view, con
             }
             return points;
         };
-        const std::vector<Vec3d> trunk = line(l.from, l.to, 18, 75, 26);
+        const std::vector<Vec3d> trunk = line(l.from, l.to, 26, 95, 28);
         const Vec3d down = l.to - l.from;
-        for (const int i : {4, 8, 11}) line(trunk[size_t(i)], trunk[size_t(i)] + down * 0.25 + Vec3d{part(luck), part(luck), part(luck)} * 420, 6, 40, 13);
+        for (const int i : {6, 11, 16}) line(trunk[size_t(i)], trunk[size_t(i)] + down * 0.25 + Vec3d{part(luck), part(luck), part(luck)} * 420, 6, 40, 13);
     }
     glBindVertexArray(0);
 }
