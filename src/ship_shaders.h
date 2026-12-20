@@ -126,6 +126,7 @@ void main() {
     vec3 result = color * light * (1.0 - metal * 0.4);
     result += around * open * (metal * 0.45 * (material == 6 ? vec3(0.6) : color * 1.8) + fresnel * (material == 6 ? 0.8 : 0.22));
     result += sunTint * pow(max(dot(n, middle), 0.0), gloss) * gloss / 60.0 * lit * facing * (0.08 + 0.5 * metal);
+    if (material == 8) glow += vec3(9.0, 8.0, 6.0) * min(lampPower, 1.0); // The searchlights.
     finalColor = finish(result + glow, turnedPos + offset);
 }
 )";

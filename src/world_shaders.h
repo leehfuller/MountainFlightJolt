@@ -6,7 +6,7 @@
 #define WORLD_GLSL_COMMON R"(#version 330
 const float RADIUS = 83443.0268;                       // PLANET_RADIUS
 const float REGION = 32768.0;                          // Noise and texture repeats are counted per REGION.
-const float HEIGHT_LOW = -300.0, HEIGHT_SPAN = 3200.0; // Heights are stored as 16 bits over this range.
+const float HEIGHT_LOW = -1300.0, HEIGHT_SPAN = 4200.0; // Heights are stored as 16 bits over this range.
 const float LAPSE = 1.0 / 2600.0;                      // Cooling per metre of height, on the 0 to 1 heat scale.
 const float PLANT_CELL = 8.0;                          // One possible tree per cell.
 // Samples along one side of a tile, and the extra ones around it. Height samples lie on the corners of the grid.
@@ -230,9 +230,42 @@ float mountains(vec3 p) {
     }
     return pow(sum / 1.834, 1.1);
 }
+// The sea floor. `off` grows with the way out from the coast: a shelf, a steep slope, and the deep.
+float seaFloor(vec3 metres, float off) {
+    float deep = smoothstep(0.040, 0.085, off), rough = cloudy(metres, 36, 4, 411u);
+    float height = -1.0 - 800.0 * min(off, 0.06) - 340.0 * deep - min(900.0 * max(off - 0.085, 0.0), 110.0);
+    height += deep * 150.0 * (rough - 0.5);
+    // Rocky banks on the shelf.
+    float banks = smoothstep(0.50, 0.62, cloudy(metres, 52, 3, 421u)), crags = 1.0 - abs(2.0 * cloudy(metres, 210, 2, 426u) - 1.0);
+    height += smoothstep(0.008, 0.030, off) * (1.0 - 0.5 * deep) * banks * (10.0 + 16.0 * crags);
+    // Mountain ranges in the deep, along which the sea floor is torn open.
+    height += 620.0 * smoothstep(0.50, 0.62, cloudy(metres, 3, 2, 441u)) * deep * mountains(metres);
+    // Canyons run down from the shelf.
+    vec3 bent = metres + 520.0 * (vec3(cloudy(metres, 30, 2, 431u), cloudy(metres, 30, 2, 433u), cloudy(metres, 30, 2, 435u)) - 0.5);
+    float canyon = min(abs(2.0 * cloudy(bent, 8, 2, 437u) - 1.0), 0.03 + abs(2.0 * cloudy(bent, 19, 2, 439u) - 1.0));
+    height -= 190.0 * (1.0 - smoothstep(0.015, 0.13, canyon)) * smoothstep(0.018, 0.050, off) * (1.0 - smoothstep(0.10, 0.16, off));
+    // Trenches.
+    float trench = abs(2.0 * cloudy(bent, 3, 2, 451u) - 1.0);
+    height -= 720.0 * smoothstep(0.15, 0.015, trench) * smoothstep(0.070, 0.105, off);
+    // Seamounts: drowned volcanoes, some with a flat top just below the light.
+    vec4 s = scattered(metres, 4300.0, 461u);
+    if (s.w < 0.5 && deep > 0.0) {
+        float radius = 800.0 + 900.0 * fract(s.w * 23.0), away = s.z + 500.0 * (cloudy(metres, 26, 3, 464u) - 0.5);
+        float rise = pow(clamp(1.22 * (1.0 - away / radius), 0.0, 1.0), 1.7);
+        height = max(height, mix(height, -38.0 - 190.0 * fract(s.w * 57.0) + 20.0 * (rough - 0.5), rise * deep));
+    }
+    // Fields of rock needles.
+    float field = smoothstep(0.52, 0.58, cloudy(metres, 10, 2, 471u)) * smoothstep(0.035, 0.05, off) * kept(50.0);
+    if (field > 0.0) {
+        vec4 n = scattered(metres, 175.0, 481u);
+        float radius = 26.0 + 34.0 * fract(n.w * 13.0), edge = n.z + 34.0 * (cloudy(metres, 330, 2, 484u) - 0.5);
+        if (n.w < 0.6) height = max(height, min(height + field * (35.0 + 120.0 * fract(n.w * 7.0)) * smoothstep(radius * 1.35, radius * 0.45, edge), -14.0));
+    }
+    return min(height, -1.0 - 260.0 * min(off, 0.03));
+}
 float ordinary(vec3 metres, vec4 climate) {
     float land = climate.a + 0.085 * (cloudy(metres, 24, 4, 21u) - 0.5); // Bays, headlands and islands.
-    if (land < 0.0) return max(-900.0 * -land - 1.0, -260.0);
+    if (land < 0.0) return seaFloor(metres, -land);
     float inland = smoothstep(0.0, 0.07, land);
     float hot = smoothstep(0.60, 0.74, climate.r), dry = 1.0 - smoothstep(0.28, 0.48, climate.g), desert = hot * dry;
 
@@ -297,7 +330,8 @@ float world(vec3 metres) {
         vec4 s = scattered(metres, 585.0, 161u);
         float radius = 70.0 + 130.0 * fract(s.w * 11.0), edge = s.z + 90.0 * (cloudy(metres, 190, 3, 164u) - 0.5);
         float tall = (16.0 + 70.0 * fract(s.w * 5.0)) * (0.6 + 0.8 * cloudy(metres, 160, 2, 167u));
-        if (s.w < 0.42) height = max(height, mix(-60.0, tall, smoothstep(radius, radius * 0.80, edge) * smoothstep(0.24, 0.18, climate.r)));
+        float cold = smoothstep(0.24, 0.18, climate.r); // Most of the ice is under water, down to the sea floor.
+        if (s.w < 0.42) height = max(height, mix(mix(min(height, -25.0), -25.0, smoothstep(radius * 1.7, radius * 0.95, edge) * cold), tall, smoothstep(radius, radius * 0.80, edge) * cold));
     }
     // Coral rings around shallow lagoons in warm seas.
     if (climate.r > 0.56 && climate.a < -0.035) {
@@ -311,7 +345,7 @@ float world(vec3 metres) {
             float id = hash1(c, 172u + worldSeed), ring = 420.0 + 620.0 * fract(id * 9.0), away = length(metres - q * (RADIUS / r)) + bend - ring;
             if (id < 0.26) reef = max(reef, -5.5 - 1.5 * smoothstep(-60.0, -300.0, away) - max(away - 60.0, 0.0) * 0.32 + exp(-away * away / 9000.0) * sand);
         }
-        reef = mix(-70.0, reef, (1.0 - smoothstep(-0.050, -0.035, climate.a)) * smoothstep(0.56, 0.60, climate.r)); // No sudden edges.
+        reef = mix(min(height, -70.0), reef, (1.0 - smoothstep(-0.050, -0.035, climate.a)) * smoothstep(0.56, 0.60, climate.r)); // No sudden edges.
         height = max(height, reef);
     }
     // Volcanoes rise from land or sea alike.
@@ -319,7 +353,7 @@ float world(vec3 metres) {
         float d = v.z * (1.0 + 0.22 * (cloudy(metres, 14, 3, 181u) - 0.5) * smoothstep(300.0, 1500.0, v.z));
         float top = (1350.0 + 600.0 * fract(v.w * 17.0)) * volcanoSize(v.w);
         float slope = pow(clamp(1.0 - max(d, CRATER) / VOLCANO_REACH, 0.0, 1.0), 2.5) / pow(1.0 - CRATER / VOLCANO_REACH, 2.5);
-        float cone = mix(-280.0, top, slope);
+        float cone = mix(min(height, -280.0), top, slope);
         cone -= 240.0 * smoothstep(CRATER, CRATER * 0.62, d); // The crater, with a flat lake of lava.
         cone -= 9.0 * lavaAt(v) * smoothstep(CRATER, CRATER * 1.3, v.z);
         height = max(height, cone);
@@ -359,12 +393,13 @@ vec4 gullies(vec3 p, vec3 across, uint seed) {
 void main() {
     vec2 m = tilePlace(HEIGHT_BORDER);
     float height = land(ivec2(0));
-    if (height > 1.0) {
+    if (height > 1.0 || height < -8.0) {
+        bool dry = height > 0.0;
         vec3 change, up = tileDirection(m, change), p = faceAxes * up * RADIUS;
         int reach = texel < 6.0 ? 3 : texel < 12.0 ? 2 : 1;
         vec3 slope = slopeFrom(m, land(ivec2(reach, 0)) - land(ivec2(-reach, 0)), land(ivec2(0, reach)) - land(ivec2(0, -reach))) / (2.0 * float(reach) * texel);
         // Every octave follows the slopes left by the larger ones, so small gullies branch off big ones.
-        float above = smoothstep(2.0, 40.0, height);
+        float above = dry ? smoothstep(2.0, 40.0, height) : 0.8 * smoothstep(8.0, 60.0, -height);
         float size = 512.0;
         float strength = 0.125; // Depth relative to width.
         for (int i = 0; i < 6; ++i) {
@@ -383,7 +418,7 @@ void main() {
         // Broken rock on the steepest faces, and slight unevenness elsewhere.
         float steep = smoothstep(0.7, 1.4, length(slope));
         height += kept(32.0) * (steep * 5.0 + above * 2.0) * (spaceNoise(p / 32.0, 5u) - 0.5) + kept(16.0) * steep * 2.0 * (spaceNoise(p / 16.0, 6u) - 0.5);
-        height = max(height, 0.5);
+        height = dry ? max(height, 0.5) : min(height, -1.0);
     }
     result = storeHeight(height);
 }
@@ -415,17 +450,17 @@ uniform vec2 tileMiddle;      // In metres along the face.
 uniform vec3 sunDir;          // In planet space.
 out vec4 result;
 bool inside(vec2 m, float size) { return max(abs(m.x), abs(m.y)) < size * (0.5 + 5.0 / TILE_QUADS); }
-// Height of a place (in face axes, any length) above the ground.
-float clearance(vec3 q) {
+// Height of a place (in face axes, any length) above the ground, or above `low` where the ground is lower.
+float clearance(vec3 q, float low) {
     float stored;
     vec2 m = atan(q.xz / max(q.y, 1.0)) * RADIUS - tileMiddle;
     if (inside(m, tileSize)) stored = textureLod(heightMap, heightUV(m, tileSize), 0.0).r;
     else if (inside(m - wider.xy, wider.z)) stored = textureLod(widerMap, heightUV(m - wider.xy, wider.z), 0.0).r;
     else if (inside(m - widest.xy, widest.z)) stored = textureLod(widestMap, heightUV(m - widest.xy, widest.z), 0.0).r;
     else stored = textureLod(baseMap, faceAxes * q, 0.0).r;
-    return length(q) - RADIUS - max(readHeight(stored), 0.0);
+    return length(q) - RADIUS - max(readHeight(stored), low);
 }
-float ground(vec2 m) { return max(readHeight(textureLod(heightMap, heightUV(m, tileSize), 0.0).r), 0.0); }
+float ground(vec2 m) { return readHeight(textureLod(heightMap, heightUV(m, tileSize), 0.0).r); }
 void main() {
     vec2 m = tilePlace(SURFACE_BORDER), e = vec2(texel, 0.0);
     float h = ground(m);
@@ -433,20 +468,21 @@ void main() {
     vec3 slope = slopeFrom(m, ground(m + e) - ground(m - e), ground(m + e.yx) - ground(m - e.yx)) / (2.0 * texel);
     mat3 level = levelAxes(up);
     vec3 n = normalize(vec3(-dot(slope, level[0]), 1.0, -dot(slope, level[2])));
-    // Walk towards the sun to find mountain shadows.
-    vec3 at = up * (RADIUS + h), sun = transpose(faceAxes) * sunDir;
+    // Walk towards the sun to find mountain shadows. For the sea floor it is the light on the waves above.
+    vec3 at = up * (RADIUS + max(h, 0.0)), sun = transpose(faceAxes) * sunDir;
     float grain = texel / 4.0, lit = smoothstep(-0.07, 0.03, dot(up, sun)), t = 6.0 * grain;
     for (int i = 0; i < 90 && lit > 0.0 && t < 16000.0; ++i) {
-        lit = min(lit, 0.6 + 11.0 * clearance(at + sun * t) / t);
+        lit = min(lit, 0.6 + 11.0 * clearance(at + sun * t, 0.0) / t);
         t += 4.0 * grain + t * 0.045;
     }
     // Measure how much sky the surrounding ground hides.
-    float open = 0.0;
+    float open = 0.0, low = h < 0.0 ? HEIGHT_LOW : 0.0;
+    at = up * (RADIUS + h);
     for (int d = 0; d < 12; ++d) {
         float angle = (float(d) + 0.5) * 6.2831853 / 12.0;
         vec3 dir = level[0] * cos(angle) + level[2] * sin(angle);
         float horizon = 0.0, r = 6.0 * grain;
-        for (int s = 0; s < 8; ++s) { horizon = max(horizon, -clearance(at + dir * r) / r); r *= 1.9; }
+        for (int s = 0; s < 8; ++s) { horizon = max(horizon, -clearance(at + dir * r, low) / r); r *= 1.9; }
         open += 1.0 - horizon / sqrt(1.0 + horizon * horizon);
     }
     // Random rounding hides the steps of 8-bit storage.
@@ -457,13 +493,29 @@ void main() {
 )";
 
 // ---------------------------------------------------------------------------------------------
-// Cover map, one cell per possible tree: kind / 8, lava, grass cover, tree cover. Only the finest tiles have kinds.
-// Kinds: 0 none, 1 conifer, 2 broadleaf, 3 palm, 4 bush, 5 acacia, 6 cactus
+// Cover map, one cell per possible tree: kind / 16, lava, grass cover, tree cover. Only the finest tiles have kinds.
+// Kinds: 0 none, 1 conifer, 2 broadleaf, 3 palm, 4 bush, 5 acacia, 6 cactus. In the sea: 7 kelp, 8 branching coral,
+// 9 table coral, 10 brain coral, 11 sea fan, 12 tube sponge, 13 vent chimney. There, the covers are sea grass and reef.
 // ---------------------------------------------------------------------------------------------
 static const char* const PLANT_SHADER = WORLD_GLSL_COMMON WORLD_GLSL_NOISE WORLD_GLSL_CLIMATE R"(
 uniform sampler2D heightMap;
 uniform sampler2D surfaceMap;
 out vec4 result;
+vec3 underSea(vec3 metres, float depth, float heat, float flatness, vec4 region, vec2 luck, float mixing) { // Kind, sea grass, reef.
+    float patches = 0.6 * cloudy(metres, 110, 3, 511u) + 0.4 * cloudy(metres, 460, 2, 521u), clean = 1.0 - smoothstep(0.1, 0.4, region.a);
+    float warm = smoothstep(0.47, 0.56, heat), gentle = smoothstep(0.55, 0.80, flatness);
+    float reef = warm * clean * smoothstep(0.46, 0.55, patches + 0.06 * (1.0 - gentle)) * smoothstep(3.0, 7.0, depth) * smoothstep(85.0, 50.0, depth) * smoothstep(0.35, 0.55, flatness);
+    float kelp = smoothstep(0.20, 0.26, heat) * (1.0 - warm) * clean * gentle * smoothstep(0.49, 0.55, patches) * smoothstep(7.0, 11.0, depth) * smoothstep(58.0, 42.0, depth);
+    float sponge = (0.04 + 0.12 * smoothstep(0.46, 0.56, patches) * smoothstep(60.0, 130.0, depth)) * smoothstep(12.0, 30.0, depth) * smoothstep(1300.0, 700.0, depth) * smoothstep(0.35, 0.55, flatness);
+    float vents = smoothstep(0.60, 0.66, cloudy(metres, 44, 3, 531u)) * smoothstep(0.50, 0.58, cloudy(metres, 3, 2, 441u)) * smoothstep(170.0, 260.0, depth) * gentle;
+    float grass = smoothstep(0.50, 0.42, patches) * gentle * clean * smoothstep(1.8, 3.5, depth) * smoothstep(34.0, 20.0, depth) * smoothstep(0.24, 0.34, heat);
+    float kind = 0.0;
+    if (luck.x < reef * 0.85) kind = mixing < 0.40 ? 8.0 : mixing < 0.60 ? 9.0 : mixing < 0.80 ? 10.0 : mixing < 0.93 ? 11.0 : 12.0;
+    else if (luck.x < kelp * 0.8) kind = 7.0;
+    else if (luck.x < vents * 0.22) kind = 13.0;
+    else if (luck.y < sponge) kind = mixing < 0.5 ? 12.0 : 11.0;
+    return vec3(kind, grass, max(reef, vents));
+}
 void main() {
     ivec2 cell = ivec2(gl_FragCoord.xy) - ivec2(COVER_BORDER);
     bool finest = tileSize < COVER_CELLS * PLANT_CELL * 1.5;
@@ -500,7 +552,11 @@ void main() {
     float grass = smoothstep(0.16, 0.36, wet + 0.35 * (patches - 0.5)) * smoothstep(0.74, 0.84, flatness) * mix(smoothstep(3.0, 6.0, height), smoothstep(0.5, 1.5, height), swamp) * smoothstep(0.17, 0.26, heat);
     grass = max(grass, savanna * smoothstep(0.74, 0.84, flatness) * smoothstep(3.0, 6.0, height)) * barren;
     grass = max(grass, smoothstep(0.2, 0.6, region.g) * smoothstep(0.30, 0.60, flatness) * dryland);
-    result = vec4(finest ? kind / 8.0 : 0.0, feature.r, grass, cover);
+    if (height < -1.5) {
+        vec3 sea = underSea(metres, -height, climate.r, flatness, region, luck, size);
+        kind = sea.x; grass = sea.y; cover = sea.z;
+    }
+    result = vec4(finest ? kind / 16.0 : 0.0, feature.r, grass, cover);
 }
 )";
 
@@ -537,7 +593,9 @@ void main() {
     color = mix(color, vec3(0.95, 0.97, 1.0), smoothstep(0.20, 0.12, heat));
     color *= 0.62 + 0.55 * clamp(0.75 + dot(normal.xy, vec2(-0.6, 0.6)), 0.0, 1.5); // Lit from the top left, like a printed map.
     color = mix(color, vec3(1.0, 0.42, 0.08), min(feature.r * 1.6, 1.0));
-    vec3 sea = mix(vec3(0.25, 0.56, 0.64), vec3(0.07, 0.20, 0.36), smoothstep(0.0, 90.0, -height));
+    vec2 fall = vec2(heightOf(p + east * step) - heightOf(p - east * step), heightOf(p + north * step) - heightOf(p - north * step)) / (2.0 * step);
+    vec3 sea = mix(mix(vec3(0.25, 0.56, 0.64), vec3(0.10, 0.27, 0.44), smoothstep(0.0, 110.0, -height)), vec3(0.025, 0.075, 0.18), smoothstep(150.0, 950.0, -height));
+    sea *= 0.80 + 0.35 * clamp(0.6 + dot(normalize(vec3(-fall, 1.0)).xy, vec2(-0.6, 0.6)), 0.0, 1.5);
     sea = mix(sea, vec3(0.80, 0.89, 0.94), smoothstep(0.17, 0.10, climate.r));
     result = vec4(mix(color, sea, smoothstep(0.6, -0.6, height)), 1.0);
 }

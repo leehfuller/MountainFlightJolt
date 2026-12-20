@@ -219,15 +219,16 @@ void TerrainSystem::collect(bool wait) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, tile->buffers[0]);
         glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, GLsizeiptr(heights->stored.size() * 2), heights->stored.data());
         const auto [low, high] = std::minmax_element(heights->stored.begin(), heights->stored.end());
-        const auto metres = [](uint16_t h) { return std::max(float(h) * (HEIGHT_SPAN / 65535.0f) + HEIGHT_LOW, 0.0f); };
-        tile->low = metres(*low); tile->high = metres(*high);
+        const auto metres = [](uint16_t h) { return float(h) * (HEIGHT_SPAN / 65535.0f) + HEIGHT_LOW; };
+        tile->low = metres(*low);
+        tile->high = tile->low < 0 ? std::max(metres(*high), 0.0f) : metres(*high); // Over a sea floor there is water.
         if (tile->key.level == FINEST_LEVEL) {
             std::vector<uint8_t> cells(size_t(COVER_SIZE) * COVER_SIZE * 4);
             glBindBuffer(GL_PIXEL_PACK_BUFFER, tile->buffers[1]);
             glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, GLsizeiptr(cells.size()), cells.data());
             for (int y = 0; y < COVER_CELLS; ++y) for (int x = 0; x < COVER_CELLS; ++x) {
-                const int kind = (cells[size_t((y + COVER_BORDER) * COVER_SIZE + x + COVER_BORDER) * 4] * 8 + 127) / 255;
-                if (kind) tile->plantKinds[size_t(y / 16 * 8 + x / 16)] |= uint8_t(1 << kind);
+                const int kind = (cells[size_t((y + COVER_BORDER) * COVER_SIZE + x + COVER_BORDER) * 4] * 16 + 127) / 255;
+                if (kind) tile->plantKinds[size_t(y / 16 * 8 + x / 16)] |= uint16_t(1 << kind);
             }
         }
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -254,7 +255,7 @@ double TerrainSystem::distanceTo(const TileKey& key, double low, double high, Ve
 void TerrainSystem::look(const TileKey& key, Vec3d viewer, Vec3d ahead) {
     const auto found = tiles.find(key.packed());
     if (found == tiles.end()) {
-        const double near = std::min(distanceTo(key, 0, HIGHEST_GROUND, viewer), distanceTo(key, 0, HIGHEST_GROUND, ahead));
+        const double near = std::min(distanceTo(key, HEIGHT_LOW, HIGHEST_GROUND, viewer), distanceTo(key, HEIGHT_LOW, HIGHEST_GROUND, ahead));
         wanted.push_back({key, near / key.size()});
         return;
     }
@@ -308,7 +309,7 @@ void TerrainSystem::dropOld() {
     }
 }
 
-double TerrainSystem::heightAt(Vec3d place) const {
+double TerrainSystem::floorAt(Vec3d place) const {
     const int face = faceOf(place);
     const FacePoint at = onFace(face, place);
     const double size = FACE_SIZE / (1 << FINEST_LEVEL);
@@ -316,10 +317,10 @@ double TerrainSystem::heightAt(Vec3d place) const {
     int x = std::clamp(int((at.u + FACE_SIZE / 2) / size), 0, last), y = std::clamp(int((at.v + FACE_SIZE / 2) / size), 0, last);
     for (int level = FINEST_LEVEL; level >= 3; --level, x /= 2, y /= 2)
         if (const Tile* tile = find({face, level, x, y}); tile && tile->heights) return tile->heights->heightAt(at.u, at.v);
-    return roughHeightAt(place);
+    return roughFloorAt(place);
 }
 
-double TerrainSystem::roughHeightAt(Vec3d d) const {
+double TerrainSystem::roughFloorAt(Vec3d d) const {
     // OpenGL's way of finding the face of a cube map and the place on it.
     const double x = std::fabs(d.x), y = std::fabs(d.y), z = std::fabs(d.z);
     int face; double s, t, m;
@@ -330,7 +331,7 @@ double TerrainSystem::roughHeightAt(Vec3d d) const {
     const int ix = int(std::floor(gx)), iy = int(std::floor(gy));
     const auto at = [&](int i, int j) {
         const uint16_t h = baseHeights[(size_t(face) * BASE_SIZE + size_t(std::clamp(j, 0, BASE_SIZE - 1))) * BASE_SIZE + size_t(std::clamp(i, 0, BASE_SIZE - 1))];
-        return std::max(double(h) * (HEIGHT_SPAN / 65535.0) + HEIGHT_LOW, 0.0);
+        return double(h) * (HEIGHT_SPAN / 65535.0) + HEIGHT_LOW;
     };
     const double fx = gx - ix, fy = gy - iy;
     return (at(ix, iy) * (1 - fx) + at(ix + 1, iy) * fx) * (1 - fy) + (at(ix, iy + 1) * (1 - fx) + at(ix + 1, iy + 1) * fx) * fy;
@@ -351,6 +352,7 @@ std::vector<const Tile*> TerrainSystem::finestNear(Vec3d place, double radius) c
 }
 
 float TerrainSystem::sunlightAt(Vec3d place) const {
+    if (altitudeOf(place) < 0) place = normalize(place) * PLANET_RADIUS; // Under water, it is the light on the waves above.
     const double height = dot(normalize(place), SUN_DIRECTION);
     float lit = float(std::clamp((height + 0.07) / 0.1, 0.0, 1.0));
     double t = 10;

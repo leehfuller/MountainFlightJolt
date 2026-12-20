@@ -1,6 +1,6 @@
 # MountainFlight — raylib + Jolt Physics (C++20)
 
-A third-person planetary flight prototype. You fly a salvage ship, seen from behind, around a whole round planet: seas, coral islands, volcanoes, canyons, limestone towers, lakes, swamps, savanna, deserts, salt flats, autumn woods, mountains and polar ice. You can fly from the treetops to orbit without a break. People in escape pods wait to be rescued, boulders roll down the slopes, and three Reapers, biomechanical alien interceptors, roam on their own. The only picture files are the platings of the ship and the Reaper in `assets/`.
+A third-person planetary flight prototype. You fly a salvage ship, seen from behind, around a whole round planet: seas, coral islands, volcanoes, canyons, limestone towers, lakes, swamps, savanna, deserts, salt flats, autumn woods, mountains and polar ice. You can fly from the bottom of the sea to orbit without a break. People in escape pods wait to be rescued, boulders roll down the slopes, and three Reapers, biomechanical alien interceptors, roam on their own. The only picture files are the platings of the ship and the Reaper in `assets/`.
 
 ## Windows (VS Code + Visual Studio 2026 compiler)
 
@@ -61,12 +61,13 @@ The top map shows the whole planet with north at the top, and the dark half is w
 - **Precision**: positions are doubles with their origin in the middle of the planet. The scene is drawn relative to the camera, with a logarithmic depth buffer that covers a blade of grass and the whole globe at once. Jolt's origin follows the ship.
 - **Drawing the ground** (`PlanetRenderer`): CDLOD with 2 m triangles near the ship, blended so that they do not pop. Trees are real 3D shapes near the ship and a painted canopy beyond. Grass is drawn blade by blade.
 - **Air** (`AtmosphereRenderer`): scattering of sunlight in air with Rayleigh, dust and ozone, worked out on the graphics card every frame. The sun stands still, so the planet has a day side, sunsets and a night side.
-- **Physics** (`PhysicsWorld`): Jolt at 60 Hz. The ground near the ship is made of `HeightFieldShape` tiles, built on another thread and removed behind the ship. Gravity points to the middle of the planet. The ship is a ball of 12 m radius without gravity, so its nose can poke into a cliff. The sea is solid.
+- **Physics** (`PhysicsWorld`): Jolt at 60 Hz. The ground near the ship is made of `HeightFieldShape` tiles, built on another thread and removed behind the ship. Gravity points to the middle of the planet. The ship is a ball of 12 m radius without gravity, so its nose can poke into a cliff. The sea is not solid: the ship dives in and is slowed down to 420 m/s there, and things float or sink in it.
 - **Things** (`WorldObjects`): boulders, crates and barrels roll and tumble. Rock spires and radio masts stand in the way. Impacts make dust and sparks, shake the view and cost speed.
 - **Reapers** (`ReaperPack`, `ReaperModel`): they wander around a region, climb over mountains, keep away from the ship and each other, and now and then fire plasma at the ground. They do not hunt the ship, and nothing can be destroyed. The shader has Fresnel iridescence, pulsing veins, an eye that brightens before a shot, breathing armour, and plasma that gathers between the blades.
+- **Sea** (`PlanetRenderer::drawWater`, `SeaLife`, `WaterEffects`): the same tiles hold the sea floor, down to 1.3 km: shelves, reefs, canyons, seamounts, trenches and hot vents. Corals, sponges, sea grass and kelp grow where depth, warmth and light suit them. Schools of fish, sharks, mantas, whales and jellyfish live in fixed places, and wrecks, drowned temples and arches of rock lie on the bottom. The ship throws up a splash when it goes in or out, leaves foam when it skims the waves, and switches on its searchlight in the dark.
 - **Weather** (`WeatherSystem`): 36 storms at a time grow, drift east with the wind and fade again in random places, and there is always one some 17 km from the start. Clouds are raymarched through a map of the whole sky that says how cloudy, tall and stormy each place is. They reach from 2.6 km, just above the highest mountains, up to 11 km, where storms spread out into an anvil, with thin ice clouds at 12.5 km. Each frame traces a quarter of the pixels, and the rest comes from the frames before, moved along with the clouds. Below a storm it gets dark, with rain (snow in the cold), lightning, and a rainbow opposite the sun. Pale discs on the maps are storms.
 - **Tuning**: for slower graphics cards, lower the 160 steps in `drawClouds` in `src/sky_shaders.h`, `LEVEL_REACH` in `src/terrain_system.h` and the ranges at the top of `src/planet_renderer.cpp`. `PEAK_HEIGHT` in `src/world_shaders.h` sets the mountain height.
-- **Limits**: trees and grass have no collision. Only the ship casts an exact shadow; other things have a round one.
+- **Limits**: trees, grass, corals and sea animals have no collision. From above, the sea is see-through only within 4.8 km. Only the ship casts an exact shadow; other things have a round one.
 
 ## Source layout
 
@@ -75,7 +76,9 @@ The top map shows the whole planet with north at the top, and the dark half is w
 - `src/flight_controller.h`: mouse flight controls, the chase camera and their tuning values.
 - `src/geometry.h`: the shape of the planet, double-precision vectors and local axes.
 - `src/terrain_system.*`, `src/world_shaders.h`: generate the planet tile by tile.
-- `src/planet_renderer.*`, `src/terrain_shaders.h`, `src/plants.h`: draw the ground, sea, trees and grass.
+- `src/planet_renderer.*`, `src/terrain_shaders.h`, `src/plants.h`: draw the ground, the sea and its floor, plants and corals.
+- `src/sea_life.*`: fish and other sea animals.
+- `src/water_effects.*`: splashes, spray, foam, bubbles and water on the window.
 - `src/atmosphere_renderer.*`, `src/sky_shaders.h`: air, sky, clouds and the final picture.
 - `src/weather.*`: storms, lightning and falling rain or snow.
 - `src/physics_world.*`: everything solid.

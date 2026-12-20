@@ -17,7 +17,7 @@ uniform sampler2D foliageMap;
 uniform mat3 tileAxes;     // East, out and north of the tile's face along the axes of the scene.
 uniform vec3 tileOffset;   // The middle of the tile at sea level, relative to the camera.
 uniform vec2 tileMetres;   // The same place along the face, from 0 to REGION, for textures that repeat.
-uniform float treeRange;
+uniform float treeRange, seaRange;
 // A place on the tile relative to the camera. `level` turns from level axes at that place to the axes of the scene.
 vec3 placeOnTile(vec2 m, float h, out mat3 level, out vec3 planetUp) {
     vec3 change, up = tileDirection(m, change);
@@ -63,6 +63,7 @@ uniform vec3 parentPlace;     // Middle of the parent tile relative to this one,
 uniform vec3 patchOrigin;     // First corner relative to the middle of the tile, and the grid spacing.
 uniform float patchReach;     // How far away this level is used.
 uniform float slideGrid;      // 0 for patches whose grid must stay as it is.
+uniform int layer;            // 0 the surface of land and sea, 1 the ground with the sea floor, 2 only the water.
 uniform vec2 parentMix;       // How much of the parent to show at once, and how much more with distance.
 out vec3 worldPos;            // Relative to the camera.
 out vec3 flatPos;             // Along the face, with the height in y.
@@ -71,6 +72,7 @@ out vec3 sunLevel, viewLevel; // Directions of the sun and the viewer in level a
 out vec3 planetUp;
 out vec3 sunShine, skyShine;
 out float toParent;
+out vec3 toLamp;              // In level axes.
 float heightAt(vec2 m, float mixed) {
     float own = tileHeight(m);
     return mixed <= 0.0 ? own : mix(own, readHeight(textureLod(parentHeightMap, heightUV(m - parentPlace.xy, parentPlace.z), 0.0).r), mixed);
@@ -84,7 +86,7 @@ void main() {
     float far = smoothstep(0.80, 0.98, length(placeOnTile(m, max(tileHeight(m), 0.0), level, planetUp)) / patchReach);
     m -= mod(vertexPosition.xz, 2.0) * spacing * max(far, parentMix.x * step(0.001, parentMix.y)) * slideGrid;
     toParent = clamp(parentMix.x + parentMix.y * far, 0.0, 1.0);
-    float raw = heightAt(m, toParent), h = max(raw, 0.0);
+    float raw = heightAt(m, toParent), h = layer == 1 ? raw : layer == 2 ? 0.0 : max(raw, 0.0);
     worldPos = placeOnTile(m, h, level, planetUp);
     tilePos = m;
     flatPos = vec3(tileMetres.x + m.x, h, tileMetres.y + m.y);
@@ -94,21 +96,23 @@ void main() {
     if (near > 0.0) {
         float flatness = unpackNormal(textureLod(surfaceMap, surfaceUV(m, tileSize), 0.0).xy).y;
         float rock = textureLod(rockMap, tiled(flatPos.xz, 512.0), 2.0).b - 0.5;
-        float bump = near * rock * 4.5 * (1.0 - smoothstep(0.70, 0.88, flatness)) * step(0.0, raw);
+        float bump = near * rock * 4.5 * (1.0 - smoothstep(0.70, 0.88, flatness)) * (layer == 1 ? step(2.5, abs(raw)) : layer == 2 ? 0.0 : step(0.0, raw));
         float swell = textureLod(waterMap, tiled(flatPos.xz + vec2(time * 7.0, time * 3.0), 128.0), 2.0).b - 0.45;
-        bump += near * swell * 3.0 * smoothstep(1.0, 14.0, -raw) * smoothstep(0.12, 0.2, climateAt(planetUp).r);
+        if (layer != 1) bump += near * swell * 3.0 * smoothstep(1.0, 14.0, -raw) * smoothstep(0.12, 0.2, climateAt(planetUp).r);
         worldPos += level[1] * bump; flatPos.y += bump;
     }
-    worldPos -= level[1] * vertexPosition.y * spacing * 3.0;
+    if (layer != 2) worldPos -= level[1] * vertexPosition.y * spacing * 3.0;
     sunLevel = transpose(level) * sunDir;
     viewLevel = -transpose(level) * worldPos;
+    toLamp = transpose(level) * (lampAt - worldPos);
     lightPlace(worldPos, sunLevel);
     sunShine = sunTint; skyShine = skyTint;
     gl_Position = project(worldPos);
 }
 )";
 
-static const char* const TERRAIN_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL CLOUD_GLSL FINISH_GLSL TERRAIN_GLSL_DRAW R"(
+// What the ground and the water have in common.
+#define GROUND_GLSL R"(
 in vec3 worldPos;
 in vec3 flatPos;
 in vec2 tilePos;
@@ -116,10 +120,12 @@ in vec3 sunLevel, viewLevel;
 in vec3 planetUp;
 in vec3 sunShine, skyShine;
 in float toParent;
+in vec3 toLamp;
 out vec4 finalColor;
 uniform sampler2D parentHeightMap;
 uniform sampler2D parentSurfaceMap;
 uniform vec3 parentPlace;
+uniform int layer;
 uniform vec4 blobs[16];      // Rocks and other things that cast a round shadow: middle and radius.
 uniform int blobCount;
 vec3 sunHere;
@@ -156,7 +162,7 @@ float shadowOfClouds(float h) {
     return 1.0 - 0.74 * cloudDensity(q, max(base + 260.0, high), w, 1.5) * smoothstep(top, base, h);
 }
 
-)" R"( // Visual Studio 2022 allows no more than 16 kB in one piece.
+)" R"(
 // Projects a texture from three sides so that cliffs are not stretched. bump collects the world-space normal change.
 vec2 threeSided(sampler2D map, float tiles, vec3 weights, inout vec3 bump, float strength) {
     vec4 x = texture(map, tiled(flatPos.zy, tiles)), y = texture(map, tiled(flatPos.xz, tiles)), z = texture(map, tiled(flatPos.xy, tiles));
@@ -170,8 +176,82 @@ vec2 threeSidedTurned(sampler2D map, float tiles, vec3 weights, inout vec3 bump,
     bump += strength * (weights.x * vec3(0.0, bx.y, bx.x) + weights.y * vec3(by.x, 0.0, by.y) + weights.z * vec3(bz.x, bz.y, 0.0));
     return x.ba * weights.x + y.ba * weights.y + z.ba * weights.z;
 }
-vec3 flatBump(vec4 t) { return vec3(t.x * 2.0 - 1.0, 0.0, t.y * 2.0 - 1.0); }
 
+)"
+#define SEA_GLSL R"(
+vec3 flatBump(vec4 t) { return vec3(t.x * 2.0 - 1.0, 0.0, t.y * 2.0 - 1.0); }
+vec3 murky(vec3 tint, vec4 region) { return mix(tint, vec3(0.040, 0.062, 0.030), region.a * 0.85); } // Swamps and lakes.
+// Foam left by splashes and by a ship that skims the waves: places relative to the camera with their age. The sizes are
+// the radius, how strong the outer ring is, and how quickly it fades.
+uniform vec4 foamAt[40];
+uniform vec4 foamSize[40];
+uniform int foamCount;
+float foam(float pattern) {
+    float most = 0.0;
+    for (int i = 0; i < foamCount; ++i) {
+        float age = foamAt[i].w, size = foamSize[i].x, away = length(worldPos - foamAt[i].xyz), r = size * (0.5 + 1.1 * sqrt(age));
+        if (away > r * 2.4) continue;
+        float ring = exp(-pow((away - r * 1.5) / (0.16 * r + 1.0), 2.0)) * foamSize[i].y;
+        most = max(most, max(ring, smoothstep(r, r * 0.35, away)) * exp(-age * foamSize[i].z));
+    }
+    return most < 0.02 ? 0.0 : 0.95 * smoothstep(1.0 - most, 1.25 - most * 0.75, pattern + 0.35);
+}
+// The sea: what lies on its surface in rgb, and how much that covers in a. `body` is the water below.
+vec4 sea(float depth, float heat, float dist, vec4 surface, vec4 region, out vec3 body) {
+    vec2 m = flatPos.xz;
+    vec4 a = texture(waterMap, tiled(m + time * vec2(7.0, 3.0), 128.0)), w = texture(waterMap, tiled(turned(m.yx - time * vec2(5.0, 2.0)), 23.0)), b = texture(waterMap, tiled(turned(m + time * vec2(-3.0, 4.0)), 190.0));
+    vec4 c = texture(waterMap, tiled(m + time * vec2(-1.2, 1.7), 2048.0));
+    float calm = smoothstep(0.0, 10.0, depth) * 0.7 + 0.3;
+    vec3 n = normalize(vec3(0.0, 1.0, 0.0) + calm * (flatBump(a) * 0.35 + flatBump(w) * 0.35 + flatBump(b) * 0.45 + flatBump(c) * 0.35));
+    vec3 view = normalize(viewLevel);
+
+    // Sand shows through shallow water, and dark mud in lakes and swamps.
+    vec3 bed = mix(vec3(0.62, 0.56, 0.42), vec3(0.085, 0.095, 0.060), smoothstep(0.05, 0.4, region.a)) * exp(-depth * (LOSS_ABOVE * 1.15 + WATER_DIM));
+    vec3 tint = mix(seaTint, mix(vec3(0.010, 0.045, 0.075), vec3(0.012, 0.095, 0.105), smoothstep(0.4, 0.75, heat)), smoothstep(4500.0, 30000.0, dist));
+    tint = murky(tint, region);
+    body = (bed + tint * 1.6 * (1.0 - exp(-depth * LOSS_ABOVE * 1.15))) * (skyTint * 0.75 + sunTint * 0.36 * surface.z);
+    float fresnel = min(0.02 + 0.98 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 5.0), 0.75);
+    vec3 up = reflect(-view, n);
+    vec4 top = vec4(skyTint * mix(vec3(1.97, 1.70, 1.32), vec3(0.44, 0.75, 0.92), clamp(up.y * 1.6, 0.0, 1.0)) * 0.80, 1.0) * fresnel;
+    float gloss = mix(120.0, 45.0, smoothstep(200.0, 5000.0, dist));
+    vec3 glint = sunTint * 0.55 * pow(clamp(dot(up, sunHere), 0.0, 1.0), gloss) * surface.z;
+    top.rgb += glint; top.a = max(top.a, min(glint.g * 0.8, 0.95));
+
+    // Surf rolls in over the shallows, and a few whitecaps break further out.
+    float surf = smoothstep(0.35, 1.0, sin(depth * 2.6 + time * 0.9 + a.a * 7.0)) * smoothstep(3.2, 0.3, depth) + smoothstep(0.5, 0.0, depth);
+    surf *= 1.0 - 0.9 * smoothstep(0.1, 0.5, region.a); // Lakes and swamps are calm.
+    float caps = smoothstep(0.66, 0.80, a.b * 0.5 + b.b * 0.55) * smoothstep(4.0, 20.0, depth) * 0.5;
+    float white = clamp(surf * smoothstep(0.30, 0.62, c.b * 0.6 + b.b * 0.5) + caps * c.b, 0.0, 0.9);
+    white = max(white, foam(c.b * 0.6 + b.b * 0.5));
+    top = mix(top, vec4(vec3(0.82, 0.88, 0.90) * (skyTint * 0.85 + sunTint * 0.34 * surface.z), 1.0), white);
+
+    // Polar seas freeze into floes.
+    float ice = smoothstep(0.17, 0.12, heat + 0.10 * (texture(waterMap, tiled(m, 24.0)).b - 0.5));
+    if (ice > 0.0) {
+        float floes = texture(treeMap, tiled(m, 48.0)).b * 0.7 + 0.3 * texture(treeMap, tiled(m.yx, 170.0)).b;
+        float solid = smoothstep(0.02, 0.06, ice - 0.62 + floes * 0.9);
+        vec4 snow = texture(soilMap, tiled(m, 512.0));
+        vec3 sn = normalize(vec3(0.0, 1.0, 0.0) + flatBump(snow) * 0.5);
+        top = mix(top, vec4(vec3(0.74, 0.82, 0.90) * lightOn(sn, sunHere, max(dot(sn, sunHere), 0.0) * surface.z, 1.0) * (0.85 + 0.3 * snow.b), 1.0), solid * step(0.001, ice));
+    }
+    return top;
+}
+)"
+#define GROUND_GLSL_START R"(
+void startGround(out vec3 up, out float dist, out float h, out vec4 surface) {
+    sunHere = normalize(sunLevel); sunTint = sunShine; skyTint = skyShine;
+    dist = length(worldPos); up = normalize(planetUp);
+    vec2 parentPos = tilePos - parentPlace.xy;
+    h = readHeight(texture(heightMap, heightUV(tilePos, tileSize)).r);
+    surface = texture(surfaceMap, surfaceUV(tilePos, tileSize));
+    if (toParent > 0.01) {
+        h = mix(h, readHeight(texture(parentHeightMap, heightUV(parentPos, parentPlace.z)).r), toParent);
+        surface = mix(surface, texture(parentSurfaceMap, surfaceUV(parentPos, parentPlace.z)), toParent);
+    }
+}
+)"
+
+static const char* const TERRAIN_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL CLOUD_GLSL FINISH_GLSL TERRAIN_GLSL_DRAW GROUND_GLSL SEA_GLSL GROUND_GLSL_START R"(
 // The shadows of nearby trees, which stand where plantPosition() puts them.
 float treeShadow(vec2 metres) {
     vec2 away = -normalize(sunHere.xz + 1e-5);
@@ -180,8 +260,8 @@ float treeShadow(vec2 metres) {
     for (int z = -1; z <= 1; ++z) for (int x = -1; x <= 1; ++x) {
         ivec2 cell = centre + ivec2(x, z);
         vec4 plant = texelFetch(coverMap, cell + ivec2(COVER_BORDER), 0);
-        int kind = int(plant.r * 8.0 + 0.5);
-        if (kind == 0) continue;
+        int kind = int(plant.r * 16.0 + 0.5);
+        if (kind == 0 || kind > 6) continue;
         float size = kind == 4 ? 0.35 : kind == 6 ? 0.45 : 0.65 + 0.6 * plantLuck(cell, 341u).x;
         vec2 q = metres - plantPosition(cell);
         float reach = 13.0 * size, t = clamp(dot(q, away) / reach, 0.0, 1.0);
@@ -191,43 +271,7 @@ float treeShadow(vec2 metres) {
     return light;
 }
 
-vec3 sea(float depth, float heat, float dist, vec4 surface, vec4 region) {
-    vec2 m = flatPos.xz;
-    vec4 a = texture(waterMap, tiled(m + time * vec2(7.0, 3.0), 128.0)), w = texture(waterMap, tiled(turned(m.yx - time * vec2(5.0, 2.0)), 23.0)), b = texture(waterMap, tiled(turned(m + time * vec2(-3.0, 4.0)), 190.0));
-    vec4 c = texture(waterMap, tiled(m + time * vec2(-1.2, 1.7), 2048.0));
-    float calm = smoothstep(0.0, 10.0, depth) * 0.7 + 0.3;
-    vec3 n = normalize(vec3(0.0, 1.0, 0.0) + calm * (flatBump(a) * 0.35 + flatBump(w) * 0.35 + flatBump(b) * 0.45 + flatBump(c) * 0.35));
-    vec3 view = normalize(viewLevel);
-
-    // Sand shows through shallow water, and dark mud in lakes and swamps.
-    vec3 bed = mix(vec3(0.50, 0.44, 0.32), vec3(0.085, 0.095, 0.060), smoothstep(0.05, 0.4, region.a)) * exp(-depth * vec3(0.42, 0.13, 0.11));
-    vec3 deep = mix(vec3(0.010, 0.045, 0.075), vec3(0.012, 0.095, 0.105), smoothstep(0.4, 0.75, heat)) * (1.0 - exp(-depth * 0.16));
-    deep = mix(deep, vec3(0.040, 0.062, 0.030) * (1.0 - exp(-depth * 0.5)), region.a * 0.85); // Murky swamps and lakes.
-    vec3 color = (bed * 1.3 + deep * 1.6) * (skyTint * 0.75 + sunTint * 0.36 * surface.z);
-    float fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(n, view), 0.0, 1.0), 5.0);
-    vec3 up = reflect(-view, n);
-    color = mix(color, skyTint * mix(vec3(1.97, 1.70, 1.32), vec3(0.44, 0.75, 0.92), clamp(up.y * 1.6, 0.0, 1.0)) * 0.80, min(fresnel, 0.75));
-    float gloss = mix(120.0, 45.0, smoothstep(200.0, 5000.0, dist));
-    color += sunTint * 0.55 * pow(clamp(dot(up, sunHere), 0.0, 1.0), gloss) * surface.z;
-
-    // Surf rolls in over the shallows, and a few whitecaps break further out.
-    float surf = smoothstep(0.35, 1.0, sin(depth * 2.6 + time * 0.9 + a.a * 7.0)) * smoothstep(3.2, 0.3, depth) + smoothstep(0.5, 0.0, depth);
-    surf *= 1.0 - 0.9 * smoothstep(0.1, 0.5, region.a); // Lakes and swamps are calm.
-    float caps = smoothstep(0.66, 0.80, a.b * 0.5 + b.b * 0.55) * smoothstep(4.0, 20.0, depth) * 0.5;
-    color = mix(color, vec3(0.82, 0.88, 0.90) * (skyTint * 0.85 + sunTint * 0.34 * surface.z), clamp(surf * smoothstep(0.30, 0.62, c.b * 0.6 + b.b * 0.5) + caps * c.b, 0.0, 0.9));
-
-    // Polar seas freeze into floes.
-    float ice = smoothstep(0.17, 0.12, heat + 0.10 * (texture(waterMap, tiled(m, 24.0)).b - 0.5));
-    if (ice > 0.0) {
-        float floes = texture(treeMap, tiled(m, 48.0)).b * 0.7 + 0.3 * texture(treeMap, tiled(m.yx, 170.0)).b;
-        float solid = smoothstep(0.02, 0.06, ice - 0.62 + floes * 0.9);
-        vec4 snow = texture(soilMap, tiled(m, 512.0));
-        vec3 sn = normalize(vec3(0.0, 1.0, 0.0) + flatBump(snow) * 0.5);
-        color = mix(color, vec3(0.74, 0.82, 0.90) * lightOn(sn, sunHere, max(dot(sn, sunHere), 0.0) * surface.z, 1.0) * (0.85 + 0.3 * snow.b), solid * step(0.001, ice));
-    }
-    return color;
-}
-
+)" R"(
 vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 feature) {
     vec2 m = flatPos.xz;
     vec3 n = unpackNormal(surface.xy);
@@ -330,23 +374,117 @@ vec3 land(float h, vec4 climate, float dist, vec4 surface, vec4 region, vec4 fea
     return color;
 }
 
-void main() {
-    sunHere = normalize(sunLevel); sunTint = sunShine; skyTint = skyShine;
-    float dist = length(worldPos);
-    vec3 up = normalize(planetUp);
-    vec2 parentPos = tilePos - parentPlace.xy;
-    float h = readHeight(texture(heightMap, heightUV(tilePos, tileSize)).r);
-    vec4 surface = texture(surfaceMap, surfaceUV(tilePos, tileSize));
-    if (toParent > 0.01) {
-        h = mix(h, readHeight(texture(parentHeightMap, heightUV(parentPos, parentPlace.z)).r), toParent);
-        surface = mix(surface, texture(parentSurfaceMap, surfaceUV(parentPos, parentPlace.z)), toParent);
+)" R"(
+// The sea floor: sand, silt, rock, reefs and meadows of sea grass, under moving nets of light.
+vec3 seabed(float depth, vec4 climate, float dist, vec4 surface, vec4 region) {
+    vec2 m = flatPos.xz;
+    vec3 n = unpackNormal(surface.xy), weights = pow(abs(n), vec3(4.0));
+    weights /= weights.x + weights.y + weights.z;
+    vec3 rockBump = vec3(0.0);
+    vec2 rock = threeSided(rockMap, 61.0, weights, rockBump, 0.5) * 0.34;
+    rock += threeSidedTurned(rockMap, 170.0, weights, rockBump, 0.5) * 0.33;
+    rock += threeSided(rockMap, 1400.0, weights, rockBump, 0.5) * 0.33;
+    vec4 soilNear = texture(soilMap, tiled(m, 2730.0)), soilFar = mix(texture(soilMap, tiled(m.yx, 341.0)), texture(soilMap, tiled(turned(m), 149.0)), 0.5);
+    float wide = texture(soilMap, tiled(m, 21.0)).a, middle = texture(soilMap, tiled(m, 170.0)).a;
+    vec4 plants = texture(coverMap, coverUV(tilePos));
+    float warm = smoothstep(0.42, 0.60, climate.r), bright = exp(-depth / 60.0), dark = smoothstep(90.0, 330.0, depth), edge = (soilFar.b - 0.4) * 0.16 + (rock.x - 0.5) * 0.18;
+
+    // Pale coral sand in warm shallows, then grey sand, then brown ooze. Currents leave ripples.
+    vec3 color = mix(mix(vec3(0.40, 0.37, 0.30), vec3(0.74, 0.68, 0.53), warm), vec3(0.25, 0.225, 0.185), smoothstep(20.0, 260.0, depth));
+    color *= (0.72 + 0.6 * soilFar.b) * (0.82 + 0.4 * wide) * (0.86 + 0.35 * soilNear.b);
+    vec4 ripple = texture(waterMap, tiled(m * vec2(1.0, 2.6) + wide * 40.0, 900.0)), dune = texture(waterMap, tiled(turned(m) * vec2(0.8, 2.0), 70.0));
+    vec3 bump = flatBump(ripple) * 0.9 * (1.0 - 0.6 * dark) + flatBump(dune) * 0.55 + flatBump(soilNear) * 0.35;
+    color *= 0.80 + 0.40 * ripple.b;
+
+    // Rock, crusted with algae where there is light.
+    vec3 stone = mix(vec3(0.070, 0.070, 0.078), vec3(0.27, 0.25, 0.23), smoothstep(0.28, 0.72, rock.x)) * (0.7 + 0.6 * wide);
+    vec3 crust = mix(mix(vec3(0.17, 0.20, 0.07), vec3(0.30, 0.12, 0.16), smoothstep(0.40, 0.62, middle)), vec3(0.34, 0.24, 0.08), smoothstep(0.5, 0.75, soilFar.b));
+    stone = mix(stone, crust * (0.5 + rock.x), smoothstep(0.35, 0.65, soilFar.a * 0.6 + rock.y * 0.5) * (0.25 + 0.65 * bright));
+    float berg = smoothstep(-0.012, -0.022, climate.a) * smoothstep(0.26, 0.22, climate.r) * smoothstep(0.75, 0.55, n.y);
+    stone = mix(stone, mix(vec3(0.16, 0.42, 0.56), vec3(0.62, 0.78, 0.86), rock.x), berg);
+    stone = mix(stone, vec3(0.045, 0.042, 0.045) * (0.6 + rock.x), smoothstep(0.10, 0.40, region.r));
+    float rocky = max(1.0 - smoothstep(0.70, 0.84, n.y + edge), smoothstep(0.62, 0.72, middle + (rock.x - 0.5) * 0.3) * 0.8);
+    color = mix(color, stone, rocky); bump = mix(bump, rockBump, rocky);
+
+    // Reefs: heads of coral in many colours, seen from a distance as a patchwork. In the deep it is the crust around vents.
+    vec4 heads = texture(treeMap, tiled(m, 300.0)), knobs = texture(treeMap, tiled(turned(m), 900.0));
+    float reef = smoothstep(0.25, 0.55, plants.a + (heads.b - 0.6) * 0.6);
+    float pick = fract(heads.a * 7.0 + 0.3 * knobs.a);
+    vec3 coral = pick < 0.25 ? vec3(0.52, 0.24, 0.10) : pick < 0.45 ? vec3(0.44, 0.13, 0.24) : pick < 0.62 ? vec3(0.50, 0.42, 0.12) : pick < 0.80 ? vec3(0.19, 0.30, 0.14) : vec3(0.28, 0.17, 0.42);
+    coral = mix(coral, pick < 0.4 ? vec3(0.46, 0.22, 0.06) : pick < 0.7 ? vec3(0.60, 0.55, 0.30) : vec3(0.09, 0.07, 0.07), smoothstep(120.0, 200.0, depth));
+    color = mix(color, coral * (0.35 + 0.85 * heads.b * knobs.b + 0.35 * knobs.b), reef); bump = mix(bump, flatBump(heads) * 1.1 + flatBump(knobs) * 0.9, reef);
+    // Meadows of sea grass.
+    vec4 blade = texture(grassMap, tiled(m, 2600.0));
+    float grass = smoothstep(0.30, 0.60, plants.b + (soilFar.b - 0.4) * 1.1) * (1.0 - rocky) * (1.0 - reef);
+    color = mix(color, mix(vec3(0.045, 0.085, 0.025), vec3(0.13, 0.19, 0.055), blade.b) * (0.6 + 0.8 * middle), grass); bump = mix(bump, flatBump(blade) * 0.9, grass);
+    color = mix(color, vec3(0.085, 0.095, 0.060) * (0.6 + 0.8 * soilFar.b), smoothstep(0.1, 0.5, region.a) * (1.0 - rocky));
+
+    vec3 bumped = normalize(n + bump), sun = normalize(vec3(sunHere.x / 1.33, sqrt(1.0 - (1.0 - sunHere.y * sunHere.y) / 1.77), sunHere.z / 1.33));
+    // Waves gather the sunlight into bright nets.
+    vec2 q = m + sun.xz / sun.y * depth * 0.2; float t = time;
+    float one = texture(waterMap, tiled(q + t * vec2(1.6, 0.9), 520.0)).b, two = texture(waterMap, tiled(turned(q) - t * vec2(1.1, 1.9), 260.0)).b;
+    float net = pow(clamp(1.0 - abs(one - two) * 5.5, 0.0, 1.0), 3.0), focus = exp(-depth / 55.0) * smoothstep(0.5, 4.0, depth);
+    float direct = clamp(dot(bumped, sun), 0.0, 1.0) * surface.z * mix(1.0, 0.45 + 2.3 * net, focus);
+    float shade = surface.w * mix(0.72 + 0.5 * soilFar.b, 0.55 + 0.9 * rock.x, rocky);
+    vec3 lit = color * (lightOn(bumped, sun, direct, shade) + lampOn(worldPos, bumped, toLamp));
+    if (plants.g > 0.02 || (depth > 170.0 && plants.a > 0.3)) { // Lava, and cracks that glow between the vents.
+        vec4 plates = texture(treeMap, tiled(m, 190.0)); float melt = smoothstep(0.34, 0.10, plates.b);
+        lit += vec3(2.2, 0.40, 0.04) * melt * max(smoothstep(0.3, 0.7, plants.g), 0.5 * smoothstep(170.0, 230.0, depth) * smoothstep(0.35, 0.7, plants.a));
     }
+    return lit;
+}
+void main() {
+    vec3 up, color; float dist, h; vec4 surface;
+    startGround(up, dist, h, surface);
     vec4 climate = climateAt(up), region = regionAt(up), feature = featureAt(up);
     surface.z *= shadowOfShip() * shadowOfThings() * shadowOfClouds(max(h, 0.0));
-    vec3 color;
-    if (h < 0.0) color = sea(-h, climate.r, dist, surface, region);
-    else color = land(h, climate, dist, surface, region, feature);
+    if (h < 0.0 && layer == 0) {
+        vec3 body; vec4 top = sea(-h, climate.r, dist, surface, region, body);
+        finalColor = finishAir(top.rgb + body * (1.0 - top.a), worldPos);
+        return;
+    }
+    if (h >= 0.0) color = land(h, climate, dist, surface, region, feature);
+    else {
+        seaColor = murky(seaTint, region);
+        bool hidden = camRadius > PLANET && -h * dist / max(camRadius - PLANET - h, 1.0) > 130.0; // Nothing is seen that deep from above.
+        color = hidden ? vec3(0.0) : seabed(-h, climate, dist, surface, region);
+    }
     finalColor = finish(color, worldPos);
+}
+)";
+
+// The surface of the sea over a sea floor that has been drawn already. Gives colours multiplied by their alpha.
+static const char* const WATER_FRAGMENT_SHADER = WORLD_GLSL_COMMON SCENE_GLSL CLOUD_GLSL FINISH_GLSL TERRAIN_GLSL_DRAW GROUND_GLSL SEA_GLSL GROUND_GLSL_START R"(
+uniform float splitRange;    // Further away, the ground and the water are drawn as one.
+void main() {
+    vec3 up; float dist, h; vec4 surface;
+    startGround(up, dist, h, surface);
+    if (h > 0.0) discard;
+    vec4 climate = climateAt(up), region = regionAt(up);
+    surface.z *= shadowOfShip() * shadowOfThings() * shadowOfClouds(0.0);
+    vec3 body; vec4 top = sea(-h, climate.r, dist, surface, region, body);
+    if (camRadius >= PLANET) {
+        // Nothing shows through far away, or where the water is seen so flat that there may be no floor behind it.
+        float through = -h * dist / max(camRadius - PLANET, 1.0);
+        float whole = max(smoothstep(splitRange * 0.6, splitRange * 0.92, dist), smoothstep(70.0, 125.0, through) * smoothstep(60.0, 140.0, dist)), a = mix(top.a, 1.0, whole);
+        vec3 color = top.rgb + body * (1.0 - top.a) * whole;
+        finalColor = vec4(finishAir(color / max(a, 0.001), worldPos).rgb * a, a);
+        return;
+    }
+    // From below: the whole sky is squeezed into a bright circle, and around it the waves mirror the deep.
+    vec2 m = flatPos.xz;
+    vec3 n = normalize(vec3(0.0, -1.0, 0.0) + 0.30 * flatBump(texture(waterMap, tiled(m + time * vec2(7.0, 3.0), 128.0))) + 0.35 * flatBump(texture(waterMap, tiled(turned(m + time * vec2(-3.0, 4.0)), 190.0)))
+                       + 0.30 * flatBump(texture(waterMap, tiled(m + time * vec2(-1.2, 1.7), 1400.0))));
+    vec3 dir = -normalize(viewLevel), outside = refract(dir, n, 1.33);
+    float window = dot(outside, outside) > 0.0 ? 1.0 - pow(1.0 - clamp(outside.y, 0.0, 1.0), 4.0) : 0.0;
+    vec3 sky = skyTint * mix(vec3(1.97, 1.70, 1.32), vec3(0.55, 0.85, 1.0), clamp(outside.y * 1.6, 0.0, 1.0)) * 1.15
+             + sunTint * surface.z * (9.0 * pow(max(dot(outside, sunHere), 0.0), 260.0) + 0.55 * pow(max(dot(outside, sunHere), 0.0), 12.0));
+    vec3 mirror = underGlow(normalize(worldPos)) * 1.15 + seaTint * (skyTint * 0.5 + sunTint * 0.5 * surface.z) * smoothstep(0.45, 0.75, texture(waterMap, tiled(m + time * vec2(1.2, -0.7), 900.0)).b);
+    float white = foam(texture(waterMap, tiled(m + time * vec2(-1.2, 1.7), 2048.0)).b * 0.6 + 0.25);
+    vec3 color = mix(mix(mirror, sky, window), vec3(0.70, 0.86, 0.92) * (skyTint + sunTint * 0.3), white * 0.8);
+    float a = mix(1.0, 0.70, window * (1.0 - white));
+    if (climate.r < 0.17) { color = mix(color, vec3(0.20, 0.42, 0.50) * skyTint * 1.6, 0.75); a = 1.0; }
+    finalColor = vec4(finish(color, worldPos).rgb * a, a);
 }
 )";
 
@@ -373,27 +511,30 @@ void main() {
     ivec2 cell = squareCell + ivec2(gl_InstanceID % squareCells, gl_InstanceID / squareCells);
     vec4 plant = texelFetch(coverMap, cell + ivec2(COVER_BORDER), 0);
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0); // Outside the screen.
-    if (int(plant.r * 8.0 + 0.5) != kind) return;
-    vec2 m = plantPosition(cell), metres = tileMetres + m;
-    mat3 level; vec3 planetUp; float h = max(tileHeight(m), 0.0);
+    if (int(plant.r * 16.0 + 0.5) != kind) return;
+    vec2 m = plantPosition(cell), metres = tileMetres + m; bool wet = kind >= 7;
+    mat3 level; vec3 planetUp; float h = tileHeight(m); if (!wet) h = max(h, 0.0);
     vec3 base = placeOnTile(m, h, level, planetUp);
     vec2 r = plantLuck(cell, 501u);
     float d = length(base) * (0.88 + 0.24 * r.x); // Every tree changes shape at its own distance.
     if (d < distances.x || d >= distances.y) return;
 
-    float tall = plantLuck(cell, 341u).x, size = (0.65 + 0.6 * tall) * (1.0 - smoothstep(treeRange * 0.75, treeRange, d));
+    float tall = plantLuck(cell, 341u).x, reach = wet ? seaRange : treeRange, size = (0.65 + 0.6 * tall) * (1.0 - smoothstep(reach * 0.75, reach, d));
+    if (kind == 7) size = min(size * 1.3, -h * 0.94 / 22.0); // Kelp ends below the waves.
     float turn = r.y * 6.2831853, c = cos(turn), s = sin(turn);
     mat2 spin = mat2(c, s, -s, c);
     vec3 p = vertexPosition * size;
     p.xz = spin * p.xz * (0.9 + 0.3 * r.x);
-    p.xz += vertexColor.g * size * 0.22 * vec2(sin(time * 1.7 + metres.x * 0.05 + p.y), cos(time * 1.3 + metres.y * 0.05)); // Wind.
+    p.xz += vertexColor.g * size * (wet ? 2.6 * vec2(sin(time * 0.55 + metres.x * 0.02 + p.y * 0.16), cos(time * 0.43 + metres.y * 0.02 + p.y * 0.13))
+                                        : 0.22 * vec2(sin(time * 1.7 + metres.x * 0.05 + p.y), cos(time * 1.3 + metres.y * 0.05))); // Wind and currents.
     worldPos = base + level * (p - vec3(0.0, 0.35 + d * 0.0006, 0.0));
     normal = vec3(0.0, vertexNormal.y, 0.0); normal.xz = spin * vertexNormal.xz;
     uv = vertexTexCoord;
     vec4 surface = textureLod(surfaceMap, surfaceUV(m, tileSize), 0.0);
     float heat = climateAt(planetUp).r - h * LAPSE;
     site = vec4(surface.z, surface.w, heat, r.x);
-    autumn = featureAt(planetUp).g;
+    autumn = wet ? 0.0 : featureAt(planetUp).g;
+    if (wet) site.z = -h;
     sunLevel = transpose(level) * sunDir; lightPlace(base, sunLevel); sunShine = sunTint; skyShine = skyTint;
     look = vec4(vertexColor.r, vertexColor.a, tall, smoothstep(0.26, 0.17, heat));
     gl_Position = project(worldPos);
@@ -410,12 +551,19 @@ flat in float autumn;
 uniform int kind;
 uniform int solid;           // 1 for the simple distant shapes, which have no leaf pictures.
 out vec4 finalColor;
+vec3 reefTint(float r) { // r is different for every plant.
+    float q = fract(r * 17.0);
+    if (kind == 7) return mix(vec3(0.16, 0.15, 0.035), vec3(0.30, 0.22, 0.05), q);
+    if (kind == 13) return mix(vec3(0.16, 0.12, 0.09), vec3(0.42, 0.26, 0.10), q);
+    vec3 a = q < 0.2 ? vec3(0.66, 0.30, 0.12) : q < 0.4 ? vec3(0.62, 0.17, 0.30) : q < 0.55 ? vec3(0.62, 0.52, 0.14) : q < 0.7 ? vec3(0.30, 0.22, 0.60) : q < 0.85 ? vec3(0.22, 0.42, 0.20) : vec3(0.72, 0.64, 0.50);
+    return kind == 10 ? mix(a, vec3(0.36, 0.34, 0.14), 0.5) : a;
+}
 void main() {
     float dist = length(worldPos); sunTint = sunShine; skyTint = skyShine;
     vec3 n = normalize(normal), color; float shade = look.x;
-    if (look.y < 0.5) color = kind == 3 ? vec3(0.24, 0.19, 0.13) : vec3(0.13, 0.10, 0.075);
+    if (look.y < 0.5) color = kind >= 7 ? reefTint(site.w) * 0.6 : kind == 3 ? vec3(0.24, 0.19, 0.13) : vec3(0.13, 0.10, 0.075);
     else {
-        color = treeTint(kind, site.z, site.w, autumn) * (0.8 + 0.4 * fract(site.w * 37.0));
+        color = (kind >= 7 ? reefTint(site.w) : treeTint(kind, site.z, site.w, autumn)) * (0.8 + 0.4 * fract(site.w * 37.0));
         if (solid == 1) {
             vec4 clumps = texture(treeMap, vec2(uv.x, uv.y) + site.w);
             shade *= 0.45 + 0.85 * clumps.b; n = normalize(n + vec3(clumps.x - 0.5, 0.0, clumps.y - 0.5) * 1.4);
@@ -425,11 +573,17 @@ void main() {
             if (leaf.a < mix(0.5, 0.22, smoothstep(40.0, 300.0, dist))) discard;
             color *= (0.35 + 0.95 * leaf.r) * (0.8 + 0.4 * leaf.g);
         }
-        color = mix(color, vec3(0.78, 0.83, 0.90), look.w * smoothstep(0.15, 0.7, n.y) * 0.85);
+        color = mix(color, vec3(0.78, 0.83, 0.90), kind >= 7 ? 0.0 : look.w * smoothstep(0.15, 0.7, n.y) * 0.85);
     }
     float facing = dot(n, sunLevel);
     float direct = (clamp(facing * 0.75 + 0.25, 0.0, 1.0) + 0.18 * clamp(-facing, 0.0, 1.0) * look.y) * site.x * (0.35 + 0.65 * shade);
-    finalColor = finish(color * lightOn(n, sunLevel, direct, site.y * shade), worldPos);
+    vec3 light = lightOn(n, sunLevel, direct, site.y * shade);
+    if (kind >= 7) light += lampOn(worldPos, vec3(0.0), lampAt - worldPos) * 3.0 * shade;
+    vec3 glow = kind == 13 ? vec3(2.6, 0.55, 0.06) * smoothstep(0.72, 0.95, uv.y) * smoothstep(0.35, 0.6, texture(treeMap, uv * 2.0 + time * 0.02).b) : vec3(0.0); // The mouths of vents.
+    if (kind >= 8 && kind < 13) // In the dark, many animals shine by themselves.
+        glow = (fract(site.w * 23.0) < 0.6 ? vec3(0.06, 0.55, 0.70) : fract(site.w * 41.0) < 0.5 ? vec3(0.45, 0.16, 0.75) : vec3(0.22, 0.75, 0.25)) * smoothstep(110.0, 260.0, site.z) * smoothstep(0.55, 1.0, look.x)
+             * (0.55 + 0.45 * sin(time * 1.1 + site.w * 50.0)) * step(0.35, fract(site.w * 11.0)) * 0.8;
+    finalColor = finish(color * light + glow, worldPos);
 }
 )";
 
@@ -453,7 +607,7 @@ void main() {
     vec2 m = (vec2(cell) + r) * grassSpacing - 0.5 * tileSize, metres = tileMetres + m;
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
     vec4 plants = textureLod(coverMap, coverUV(m), 0.0);
-    mat3 level; vec3 planetUp; float h = max(tileHeight(m), 0.0);
+    mat3 level; vec3 planetUp; float h = tileHeight(m); bool wet = h < -1.0; if (!wet) h = max(h, 0.0);
     vec3 base = placeOnTile(m, h, level, planetUp);
     float d = length(base);
     float tall = 1.0 - smoothstep(grassRange * 0.55, grassRange, d);
@@ -461,10 +615,10 @@ void main() {
 
     vec4 climate = climateAt(planetUp);
     float clump = wrapNoise(metres / 4.0, 8192, 621u), field = wrapNoise(metres / 32.0, 1024, 622u);
-    float height = (0.35 + 0.75 * clump + 0.35 * r2.y) * mix(1.25, 0.85, climate.g) * tall;
+    float height = (0.35 + 0.75 * clump + 0.35 * r2.y) * mix(1.25, 0.85, climate.g) * tall * (wet ? 1.7 : 1.0);
     float turn = r2.y * 6.2831853, c = cos(turn), s = sin(turn), up = vertexPosition.y;
     vec2 side = mat2(c, s, -s, c) * vertexPosition.xz;
-    float gust = sin(time * 2.1 + metres.x * 0.11 + metres.y * 0.07) * 0.5 + sin(time * 3.7 + metres.y * 0.31) * 0.2;
+    float gust = wet ? 1.1 * sin(time * 0.8 + metres.x * 0.06 + metres.y * 0.04) : sin(time * 2.1 + metres.x * 0.11 + metres.y * 0.07) * 0.5 + sin(time * 3.7 + metres.y * 0.31) * 0.2;
     vec2 lean = (side * 0.5 + vec2(0.22, 0.14) * (0.5 + gust)) * up * up * height;
     worldPos = base + level * vec3(side.x + lean.x, up * height - 0.04, side.y + lean.y);
 
@@ -473,10 +627,11 @@ void main() {
     vec3 n = unpackNormal(surface.xy);
     color = grassTint(climate.r - h * LAPSE, climate.g + (field - 0.5) * 0.25, clamp(0.25 + 0.5 * clump + 0.35 * (vertexTexCoord.x - 0.5) + 0.25 * up, 0.0, 1.0)) * (0.45 + 0.75 * up);
     // Patches of wild flowers on lush ground.
-    if (up > 0.9 && vertexTexCoord.y > 0.55 && field > 0.62 && climate.g > 0.45 && r2.x < 0.35)
+    if (wet) color = mix(vec3(0.035, 0.085, 0.022), vec3(0.16, 0.25, 0.055), clump * 0.6 + 0.4 * r2.y) * (0.40 + 0.85 * up);
+    else if (up > 0.9 && vertexTexCoord.y > 0.55 && field > 0.62 && climate.g > 0.45 && r2.x < 0.35)
         color = r.x < 0.4 ? vec3(0.75, 0.62, 0.10) : r.x < 0.7 ? vec3(0.75, 0.72, 0.70) : vec3(0.42, 0.16, 0.48);
     float shadow = 1.0 - 0.5 * plants.a;
-    color *= lightOn(normalize(n + vec3(0.0, 0.5, 0.0)), sun, clamp(dot(n, sun) * 0.8 + 0.2, 0.0, 1.0) * surface.z * shadow, surface.w);
+    color *= lightOn(normalize(n + vec3(0.0, 0.5, 0.0)), sun, clamp(dot(n, sun) * 0.8 + 0.2, 0.0, 1.0) * surface.z * shadow, surface.w) + lampOn(worldPos, vec3(0.0), lampAt - worldPos) * 3.0;
     gl_Position = project(worldPos);
 }
 )";

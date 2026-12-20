@@ -17,6 +17,10 @@ struct SceneView {
     Matrix shipShadow{};   // See ShipModel::castShadow().
     unsigned shipShadowMap = 0;
 
+    Vector3 lampAt{}, lampDir{0, 0, 1}; // The ship's searchlight, for dark water.
+    float lampPower = 0;
+    bool underSea() const { return length(eye) < PLANET_RADIUS; }
+
     static SceneView make(Vec3d eye, const LocalFrame& frame, Camera3D camera, int width, int height, float time) {
         SceneView v;
         v.eye = eye; v.frame = frame; v.width = std::max(width, 1); v.height = std::max(height, 1); v.time = time;

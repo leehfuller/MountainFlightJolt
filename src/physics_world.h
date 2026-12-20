@@ -8,7 +8,7 @@
 #include <memory>
 #include <vector>
 
-enum class Thing { Ship, Ground, Boulder, Crate, Barrel, Pod, Spire, Mast, Enemy };
+enum class Thing { Ship, Ground, Boulder, Crate, Barrel, Pod, Spire, Mast, Enemy, Wreck, Ruin, Arch };
 
 struct Pose {
     Vec3d place;                      // The middle, in planet space.
@@ -41,7 +41,8 @@ public:
     Vec3d ship() const;
     Vec3d shipBetween(double t) const; // Between the last two steps, 0 to 1, for smooth drawing.
 
-    // Loose things fall towards the planet and roll. Spires and masts stand still. Enemies go where moveEnemy() says.
+    // Loose things fall towards the planet and roll. In water, boulders sink and the rest floats, unless it is heavy (crates
+    // and barrels with variant 1). Spires, masts, wrecks, ruins and arches stand still. Enemies go where moveEnemy() says.
     // size is the radius or half the height, whichever fits the shape. See props.h for the shapes.
     int add(Thing thing, const Pose& pose, float size, int variant = 0);
     void remove(int id);

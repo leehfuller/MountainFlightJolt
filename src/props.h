@@ -55,6 +55,13 @@ public:
         return mesh;
     }
 
+    const std::vector<Vector3>& corners() const { return positions; }
+    size_t count() const { return positions.size(); }
+    // Turns and moves everything added since there were `first` corners.
+    void place(size_t first, Quaternion turn, Vector3 by) {
+        for (size_t i = first; i < positions.size(); ++i) { positions[i] = Vector3Add(Vector3RotateByQuaternion(positions[i], turn), by); normals[i] = Vector3RotateByQuaternion(normals[i], turn); }
+    }
+
 private:
     void corner(Vector3 p, Vector3 n, Color c) { positions.push_back(p); normals.push_back(n); colors.push_back(c); }
     std::vector<Vector3> positions, normals;
@@ -62,7 +69,7 @@ private:
 };
 
 namespace Props {
-constexpr int ROCKS = 4, SPIRES = 3;
+constexpr int ROCKS = 4, SPIRES = 3, RELICS = 2; // Shapes of each kind. Relics are wrecks, ruins and arches.
 constexpr float BARREL_WIDTH = 0.66f, POD_LENGTH = 0.8f, MAST_WIDTH = 0.035f;
 
 inline float bumps(Vector3 d, int variant, float scale) { // -1 to 1.
@@ -135,6 +142,89 @@ inline Mesh spire(int variant) {
         b.quad(at(i, k), at(i + 1, k), at(i + 1, k + 1), at(i, k + 1), {155, 135, 115, 128});
     }
     return b.upload();
+}
+// The wreck of a freighter, broken in two. It lies along z, with the bow at 1, and the keel is at y = 0.
+inline SolidBuilder wreck(int variant) {
+    SolidBuilder b;
+    uint32_t state = 77u + uint32_t(variant) * 991u;
+    const auto chance = [&] { state = state * 1664525u + 1013904223u; return float(state >> 8) / 16777216.0f; };
+    const auto rust = [&](float light) { const float r = chance() * 0.16f, t = chance(); return Color{static_cast<unsigned char>(255 * light * (0.42f + r + 0.10f * t)), static_cast<unsigned char>(255 * light * (0.36f + r * 0.6f)), static_cast<unsigned char>(255 * light * (0.31f + r * 0.5f)), 0}; };
+    const auto wide = [](float z) { const float s = z > 0.55f ? (z - 0.55f) / 0.45f : z < -0.8f ? (-z - 0.8f) / 0.35f : 0.0f; return 0.145f * std::sqrt(std::max(1 - s * s, 0.0f)); };
+    const auto hull = [&](float z, float part) { // part runs from the keel (0) up to the deck (1).
+        const float w = wide(z), bend = std::min(part / 0.35f, 1.0f), rise = 0.26f + (z > 0.6f ? (z - 0.6f) * 0.20f : 0.0f);
+        return Vector3{w * (0.78f * std::sqrt(1 - (1 - bend) * (1 - bend)) + 0.22f * part), part * rise, z};
+    };
+    const auto plate = [&](Vector3 a, Vector3 c, Vector3 d, Vector3 e, Color color) { b.quad(a, c, d, e, color); b.quad(e, d, c, a, color); };
+    const auto half = [&](float from, float to) {
+        constexpr int ROWS = 6;
+        const int steps = int((to - from) / 0.05f);
+        for (int i = 0; i < steps; ++i) {
+            const float z0 = from + (to - from) * float(i) / float(steps), z1 = from + (to - from) * float(i + 1) / float(steps), torn = std::min(std::fabs(z0 - 0.05f), std::fabs(z1 - 0.05f)) < 0.13f ? 0.45f : 0.07f;
+            for (const float side : {-1.0f, 1.0f}) {
+                const auto at = [&](float z, float part) { Vector3 p = hull(z, part); p.x *= side; return p; };
+                for (int r = 0; r < ROWS; ++r) if (chance() > torn * (0.5f + float(r) / ROWS)) plate(at(z0, float(r) / ROWS), at(z1, float(r) / ROWS), at(z1, float(r + 1) / ROWS), at(z0, float(r + 1) / ROWS), rust(r < 2 ? 0.75f : 1.0f));
+                for (int r = 0; r < ROWS; ++r) b.beam(Vector3Scale(at(z0, float(r) / ROWS), 0.995f), Vector3Scale(at(z0, float(r + 1) / ROWS), 0.995f), 0.0035f, rust(0.7f)); // Ribs.
+            }
+            const float w0 = wide(z0), w1 = wide(z1), high0 = hull(z0, 0.93f).y, high1 = hull(z1, 0.93f).y;
+            const bool hatch = (z0 > -0.35f && z0 < -0.12f) || (z0 > 0.25f && z0 < 0.55f);
+            if (!hatch && chance() > torn) plate({-w0, high0, z0}, {w0, high0, z0}, {w1, high1, z1}, {-w1, high1, z1}, rust(0.85f));
+            else for (const float side : {-1.0f, 1.0f}) plate({side * w0, high0, z0}, {side * w0 * 0.62f, high0, z0}, {side * w1 * 0.62f, high1, z1}, {side * w1, high1, z1}, rust(0.85f));
+            b.beam({-w0, high0, z0}, {w0, high0, z0}, 0.004f, rust(0.7f));
+        }
+    };
+    half(0.14f, 1.0f);
+    for (const float z : {0.40f, 0.70f}) { b.beam({0, 0.24f, z}, {0.02f, 0.52f, z - 0.03f}, 0.006f, rust(0.8f)); b.beam({0.015f, 0.46f, z - 0.02f}, {-0.07f, 0.33f, z + 0.14f}, 0.004f, rust(0.8f)); }
+    b.place(0, QuaternionFromEuler(0.07f, 0.16f, -0.34f), {0.05f, -0.01f, 0.06f});
+    const size_t stern = b.count();
+    half(-1.05f, -0.02f);
+    b.box({0, 0.31f, -0.72f}, {0.10f, 0.07f, 0.13f}, rust(1.15f));
+    b.box({0, 0.415f, -0.70f}, {0.085f, 0.04f, 0.085f}, rust(1.2f));
+    b.box({0, 0.475f, -0.67f}, {0.11f, 0.022f, 0.035f}, rust(1.1f));
+    const size_t funnel = b.count();
+    b.lathe({{0.032f, 0}, {0.034f, 0.16f}, {0.026f, 0.16f}, {0.026f, 0.02f}}, 12, [&](int) { return rust(1.0f); });
+    b.place(funnel, QuaternionFromEuler(-0.15f, 0, 0.1f), {0, 0.43f, -0.80f});
+    b.beam({0, 0.24f, -0.23f}, {-0.03f, 0.56f, -0.20f}, 0.006f, rust(0.8f));
+    b.place(stern, QuaternionFromEuler(-0.05f, -0.12f, 0.26f), {0, -0.02f, -0.06f});
+    return b;
+}
+// A drowned temple: steps, columns, some of them broken, and beams on top.
+inline SolidBuilder ruin(int variant) {
+    SolidBuilder b;
+    uint32_t state = 5u + uint32_t(variant) * 7919u;
+    const auto chance = [&] { state = state * 1664525u + 1013904223u; return float(state >> 8) / 16777216.0f; };
+    const auto stone = [&] { const float l = 0.66f + 0.16f * chance(); return Color{static_cast<unsigned char>(255 * l), static_cast<unsigned char>(250 * l), static_cast<unsigned char>(225 * l), 0}; };
+    for (int i = 0; i < 3; ++i) b.box({0, -0.02f + 0.045f * float(i), 0}, {0.72f - 0.05f * float(i), 0.03f, 1.05f - 0.05f * float(i)}, stone());
+    constexpr int LONG = 7, WIDE = 4;
+    const auto column = [&](float x, float z, float tall, bool whole) {
+        const size_t first = b.count();
+        for (int k = 0; k < 4; ++k) if (float(k) * 0.16f < tall) b.lathe({{0.056f - 0.003f * float(k), 0.16f * float(k)}, {0.053f - 0.003f * float(k), std::min(0.16f * float(k + 1) - 0.005f, tall)}, {0.0f, std::min(0.16f * float(k + 1) - 0.005f, tall)}}, 10, [&](int) { return stone(); });
+        if (whole) b.box({0, 0.66f, 0}, {0.075f, 0.022f, 0.075f}, stone());
+        b.place(first, QuaternionIdentity(), {x, 0.10f, z});
+    };
+    for (int i = 0; i < LONG; ++i) for (int j = 0; j < WIDE; ++j) {
+        if (i > 0 && i < LONG - 1 && j > 0 && j < WIDE - 1) continue;
+        const float x = -0.48f + 0.32f * float(j), z = -0.84f + 0.28f * float(i), luck = chance();
+        if (luck < 0.60f) {
+            column(x, z, 0.64f, true);
+            if (chance() < 0.7f && i + 1 < LONG && (j == 0 || j == WIDE - 1)) b.box({x, 0.82f, z + 0.14f}, {0.07f, 0.038f, 0.14f}, stone());
+        } else if (luck < 0.85f) column(x, z, 0.12f + 0.4f * chance(), false);
+        else { const size_t first = b.count(); column(0, 0, 0.64f, true); b.place(first, QuaternionFromEuler(1.5f, chance() * 6, 0), {x * 1.5f, 0.03f, z * 1.1f}); }
+    }
+    for (int i = 0; i < 12; ++i) { const size_t first = b.count(); b.box({0, 0, 0}, {0.04f + 0.04f * chance(), 0.03f, 0.04f + 0.06f * chance()}, stone()); b.place(first, QuaternionFromEuler(chance(), chance() * 6, chance()), {(chance() - 0.5f) * 2, 0.02f, (chance() - 0.5f) * 2.5f}); }
+    return b;
+}
+// A bridge of rock, wide enough to fly through.
+inline SolidBuilder arch(int variant) {
+    SolidBuilder b;
+    constexpr int AROUND = 44, SIDES = 18;
+    const auto at = [&](int i, int k) {
+        const float a = PI * (-0.12f + 1.24f * float(i) / AROUND), s = 2 * PI * float(k % SIDES) / SIDES, lean = float(variant);
+        const Vector3 out{std::cos(a), std::sin(a), 0}, d{out.x * std::cos(s), out.y * std::cos(s), std::sin(s)}, middle{out.x * (1.0f + 0.08f * std::sin(lean * 2)), out.y * (0.95f + 0.10f * std::cos(lean)), 0.10f * std::sin(a * 2 + lean)};
+        const float foot = std::pow(std::fabs(out.x), 3.0f), r = (0.17f + 0.17f * foot) * (1 + 0.55f * bumps(Vector3Add(d, Vector3Scale(middle, 1.7f)), variant + 40, 2.1f));
+        return Vector3Add(middle, Vector3Scale(d, r));
+    };
+    for (int i = 0; i < AROUND; ++i) for (int k = 0; k < SIDES; ++k) b.quad(at(i, k), at(i + 1, k), at(i + 1, k + 1), at(i, k + 1), {150, 140, 128, 128});
+    return b;
 }
 inline Mesh crate() {
     SolidBuilder b;

@@ -13,6 +13,7 @@ class FlightController {
 public:
     static constexpr float START_SPEED = 120.0f;  // m/s
     static constexpr float MAX_SPEED = 6000.0f; // Also the limit of the physics body.
+    static constexpr float WATER_SPEED = 420.0f; // The sea slows the ship down to this.
     static constexpr float ACCELERATION = 220.0f; // m/s per second while a mouse button is held...
     static constexpr float ACCELERATION_GAIN = 0.7f; // ...plus this share of the current speed, so high speeds come quickly.
     static constexpr float ROLL_SENSITIVITY = 0.0016f;  // Radians per mouse count.
@@ -37,6 +38,7 @@ public:
         yaw += std::sin(roll) * TURN_RATE * dt; // A banked plane turns.
         pitch = std::clamp(pitch, -MAX_PITCH, MAX_PITCH);
     }
+    void drag(float dt) { if (speed > WATER_SPEED) speed += (WATER_SPEED - speed) * (1 - std::exp(-6 * dt)); } // While under water.
     // With +Y up, facing +Z puts the right-hand side at -X.
     Vector3 forward() const {
         return {-std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
@@ -54,10 +56,10 @@ public:
         yaw = 0;
     }
     // Speed and direction from the mouse, plus the keyboard thrusters (right, up and forward, -1 to 1), in level axes.
-    Vector3 velocity(Vector3 thrusters, bool boosted) const {
+    Vector3 velocity(Vector3 thrusters, bool boosted, bool underWater) const {
         Vector3 push = Vector3Add(Vector3Add(Vector3Scale(levelRight(), thrusters.x), Vector3{0, thrusters.y, 0}), Vector3Scale(forward(), thrusters.z));
         if (Vector3LengthSqr(push) > 0) push = Vector3Scale(Vector3Normalize(push), boosted ? 1500.0f : 245.0f);
-        return Vector3ClampValue(Vector3Add(push, Vector3Scale(forward(), speed)), 0, MAX_SPEED);
+        return Vector3ClampValue(Vector3Add(push, Vector3Scale(forward(), speed)), 0, underWater ? std::max(speed, WATER_SPEED * 1.25f) : MAX_SPEED);
     }
     // Where the nose points on a compass, 0 to 360 degrees.
     float heading() const {
@@ -82,7 +84,7 @@ struct ChaseCamera {
 
     void snap(const FlightController& flight) { forward = flight.forward(); up = flight.up(); speed = flight.speed / FlightController::MAX_SPEED; lift = 0; }
 
-    // heightAt(x, z) is the ground height. Keeps the ground from coming between the camera and the ship.
+    // heightAt(x, z) is the height of the ground or the sea floor. Keeps the ground from coming between the camera and the ship.
     template <class HeightAt>
     Camera3D update(const FlightController& flight, Vector3 ship, float shipSpeed, float dt, const HeightAt& heightAt) {
         const float follow = 1 - std::exp(-FOLLOW * dt), slow = 1 - std::exp(-1.8f * dt);

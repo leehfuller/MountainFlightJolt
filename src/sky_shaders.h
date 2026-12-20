@@ -27,6 +27,10 @@ uniform samplerCube weatherMap;
 uniform vec2 cloudTurn;    // Cosine and sine of the angle that the wind has turned the clouds by.
 uniform float cloudTime;   // Seconds. Unlike `time` it never starts again.
 uniform float lightning;   // How bright the sky flashes.
+uniform vec3 seaTint;      // The colour of deep water seen from above.
+uniform vec3 lampAt, lampDir; // The ship's searchlight, relative to the camera.
+uniform float lampPower;
+const vec3 WATER_DIM = vec3(0.0130, 0.0036, 0.0028); // Share of the daylight lost per metre of depth.
 
 // Places turned with the wind, for looking up clouds.
 vec3 drifted(vec3 p) { return vec3(cloudTurn.x * p.x - cloudTurn.y * p.z, p.y, cloudTurn.x * p.z + cloudTurn.y * p.x); }
@@ -50,6 +54,16 @@ void lightAt(float r, float mu) {
     sunTint = vec3(2.22, 2.12, 2.04) * sunThroughAir(r, mu);
     float day = smoothstep(-0.14, 0.26, mu), thin = exp(-max(r - PLANET, 0.0) / 9000.0);
     skyTint = (vec3(0.34, 0.46, 0.66) * day + vec3(0.17, 0.085, 0.09) * exp(-mu * mu / 0.012)) * (0.35 + 0.65 * thin) + vec3(0.250, 0.340, 0.540) * (1.0 - day);
+    if (r < PLANET) { // Under water it gets blue, soft and dark.
+        vec3 left = exp(-(PLANET - r) * WATER_DIM);
+        skyTint = (skyTint * 0.80 + sunTint * 0.18) * left + vec3(0.016, 0.034, 0.050); sunTint *= left * 0.85;
+    }
+}
+// The searchlight on a surface. `toLamp` and `n` may be in any axes, as long as they are the same.
+vec3 lampOn(vec3 p, vec3 n, vec3 toLamp) {
+    if (lampPower <= 0.0) return vec3(0.0);
+    float far = length(toLamp), cone = smoothstep(0.72, 0.97, dot(normalize(p - lampAt), lampDir));
+    return vec3(1.0, 0.93, 0.80) * lampPower * cone * (0.25 + 0.75 * max(dot(n, toLamp / far), 0.0)) * exp(-far * vec3(0.009, 0.004, 0.0035)) / (1.0 + far * far / 40000.0);
 }
 // Storm clouds take away most of the light below them. Call after lightAt().
 void underClouds(vec3 p) {
@@ -109,9 +123,42 @@ vec4 airBefore(vec3 p) {
     return vec4(air.rgb * near * near, mix(1.0, air.a, near * near));
 }
 vec3 throughAir(float a) { return pow(vec3(max(a, 1e-4)), vec3(0.62, 1.0, 1.85)); }
-vec4 finish(vec3 color, vec3 p) { vec4 air = airBefore(p); return vec4(tone(color * throughAir(air.a) + air.rgb), 1.0); }
+vec4 finishAir(vec3 color, vec3 p) { vec4 air = airBefore(p); return vec4(tone(color * throughAir(air.a) + air.rgb), 1.0); }
+
+// The sea between the camera and what is drawn. Looking into it from above is murkier than flying in it, or the sea would
+// look like glass.
+const vec3 LOSS_ABOVE = vec3(0.150, 0.050, 0.042), LOSS_UNDER = vec3(0.0130, 0.0046, 0.0034);
+vec3 seaColor = vec3(-1.0); // A shader may set it to something murkier.
+vec3 lightOnSea(vec3 p) {
+    vec3 sun = sunTint, sky = skyTint; lightAt(PLANET, dot(upAt(p), sunDir)); underClouds(p);
+    vec3 light = skyTint * 0.75 + sunTint * 0.36; sunTint = sun; skyTint = sky; return light;
+}
+vec3 sunInWater() { return normalize(camUp * sqrt(max(1.0 - (1.0 - pow(dot(camUp, sunDir), 2.0)) / 1.77, 0.0)) + (sunDir - camUp * dot(camUp, sunDir)) / 1.33); }
+vec3 underGlow(vec3 dir) { // What an endless sea looks like from inside.
+    float depth = max(PLANET - camRadius, 0.0), up = dot(camUp, dir);
+    vec3 light = lightOnSea(vec3(0.0)) * exp(-max(depth - up * 130.0, 0.0) * WATER_DIM);
+    float halo = pow(max(dot(dir, sunInWater()), 0.0), 10.0);
+    return seaTint * vec3(0.55, 1.30, 2.10) * light * (0.62 + 0.55 * up * abs(up) + 1.1 * halo) + vec3(0.0016, 0.0062, 0.0120);
+}
+vec3 throughSea(vec3 color, vec3 p) {
+    float here = camRadius - PLANET, there = radiusAt(p) - PLANET, len = length(p);
+    if (here >= 0.0 && there >= 0.0) return color;
+    if (here < 0.0) {
+        vec3 left = exp(-LOSS_UNDER * (there < 0.0 ? len : len * here / (here - there)));
+        return color * left + underGlow(p / len) * (1.0 - left);
+    }
+    vec3 left = exp(-LOSS_ABOVE * len * there / (there - here));
+    return color * left + (seaColor.r < 0.0 ? seaTint : seaColor) * 1.6 * lightOnSea(p) * (1.0 - left);
+}
+vec4 finish(vec3 color, vec3 p) {
+    color = throughSea(color, p);
+    return camRadius < PLANET ? vec4(tone(color), 1.0) : finishAir(color, p);
+}
 // For see-through light. Brighter light covers more of what is behind it.
-vec4 finishGlow(vec3 light, vec3 p) { vec3 c = tone(light * throughAir(airBefore(p).a)); return vec4(c, max(c.r, max(c.g, c.b)) * 0.9); }
+vec4 finishGlow(vec3 light, vec3 p) {
+    if (camRadius < PLANET) light *= exp(-LOSS_UNDER * length(p)); else light *= throughAir(airBefore(p).a);
+    vec3 c = tone(light); return vec4(c, max(c.r, max(c.g, c.b)) * 0.9);
+}
 )"
 
 #define AIR_GLSL R"(
@@ -496,15 +543,60 @@ void main() {
     finalColor = vec4(texelFetch(sceneMap, ivec2(gl_FragCoord.xy), 0).rgb * (1.0 - min(cloud.a, 1.0)) + cloud.rgb, 1.0);
 }
 )";
+// Under water: what is seen where there is nothing to see, and the rays of light that come down through the waves.
+static const char* const DEEP_SHADER = "#version 330\n" SCENE_GLSL FINISH_GLSL RAY_GLSL R"(
+out vec4 finalColor;
+void main() { finalColor = vec4(tone(underGlow(rayOf(gl_FragCoord.xy))), 1.0); }
+)";
+static const char* const SHAFT_SHADER = "#version 330\n" SCENE_GLSL FINISH_GLSL RAY_GLSL R"(
+uniform sampler2D depthMap;
+out vec4 finalColor;
+void main() {
+    vec3 dir = rayOf(gl_FragCoord.xy), sun = sunInWater(), light = vec3(0.0);
+    float end = min((exp2(texelFetch(depthMap, ivec2(gl_FragCoord.xy), 0).r * 20.0) - 1.0) / dot(dir, rayZ), 420.0), depth = PLANET - camRadius;
+    float grain = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))), before = 0.0;
+    vec3 above = lightOnSea(vec3(0.0)), up = toPlanet * camUp, along = toPlanet * sun;
+    float climb = max(dot(up, along), 0.2);
+    float toSun = 0.35 + 1.5 * pow(max(dot(dir, sun), 0.0), 5.0);
+    for (int i = 0; i < 20; ++i) {
+        float part = (float(i) + grain) / 20.0, t = end * part * part, len = t - before; before = t;
+        vec3 p = dir * t; float down = depth - dot(camUp, p);
+        if (down > 0.0 && down < 260.0) { // Follow the light back up to the waves it came through.
+            vec3 wave = camPlanet + toPlanet * p + along * (down / climb);
+            float gap = textureLod(cloudNoise, wave / 640.0 + up * time * 0.010, 0.0).g * 0.6 + textureLod(cloudNoise, wave / 1500.0 - up * time * 0.006, 0.0).g * 0.4;
+            light += above * vec3(0.25, 0.75, 1.0) * smoothstep(0.50, 0.78, gap) * exp(-WATER_DIM * down * 1.6 - LOSS_UNDER * t) * smoothstep(0.0, 8.0, down) * len * 0.0042 * toSun;
+        }
+        if (lampPower > 0.0) {
+            vec3 from = p - lampAt; float far = length(from), cone = smoothstep(0.93, 0.995, dot(from / max(far, 0.01), lampDir));
+            light += vec3(0.55, 0.85, 1.0) * lampPower * cone * exp(-0.012 * far) / (1.0 + far * far / 2500.0) * exp(-LOSS_UNDER * t) * len * 0.0016;
+        }
+    }
+    finalColor = vec4(tone(light), 0.0);
+}
+)";
 static const char* const PRESENT_SHADER = R"(#version 330
 uniform sampler2D sceneMap;
+uniform float wet, time; // Water runs down the window after a dive.
 uniform vec2 screen;
 uniform float flash; // Reddens the edges after an impact.
 out vec4 finalColor;
 void main() {
     vec2 s = gl_FragCoord.xy / screen * 2.0 - 1.0;
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    if (wet > 0.01) {
+        vec2 shift = vec2(sin(s.y * 9.0 + time * 5.0) + sin(s.y * 23.0 - time * 7.0 + s.x * 6.0), sin(s.x * 11.0 + s.y * 5.0 + time * 4.0)) * 5.0 * smoothstep(0.55, 1.0, wet);
+        for (int k = 0; k < 2; ++k) { // Drops, each in its own cell, slide down and dry up.
+            vec2 size = screen.y * (k == 0 ? vec2(0.10, 0.22) : vec2(0.045, 0.08)), q = gl_FragCoord.xy / size; q.x += float(k) * 0.37;
+            float column = fract(sin(floor(q.x) * 91.7 + float(k) * 17.0) * 4375.5); q.y += time * (0.15 + 0.9 * column) * (k == 0 ? 1.0 : 0.15) + column * 7.0;
+            vec2 cell = floor(q), r = fract(sin(vec2(dot(cell, vec2(127.1, 311.7)), dot(cell, vec2(269.5, 183.3)))) * 43758.5453);
+            vec2 d = (fract(q) - 0.25 - 0.5 * r) * size / size.x; d.y *= d.y > 0.0 ? 0.55 : 1.0; // Pointed at the top.
+            float radius = (0.10 + 0.13 * r.x) * smoothstep(r.y * 0.85, r.y * 0.85 + 0.2, wet), far = length(d) / max(radius, 0.001);
+            if (far < 1.0) shift -= d / max(radius, 0.001) * far * screen.y * (k == 0 ? 0.075 : 0.035);
+        }
+        pixel = clamp(pixel + ivec2(shift), ivec2(0), ivec2(screen) - 1);
+    }
     // The picture has finer steps of colour than a screen. A little noise hides the steps.
     float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
-    finalColor = vec4(mix(texelFetch(sceneMap, ivec2(gl_FragCoord.xy), 0).rgb, vec3(0.75, 0.06, 0.03), flash * smoothstep(0.5, 1.7, dot(s, s)) * 0.8) + noise / 255.0, 1.0);
+    finalColor = vec4(mix(texelFetch(sceneMap, pixel, 0).rgb, vec3(0.75, 0.06, 0.03), flash * smoothstep(0.5, 1.7, dot(s, s)) * 0.8) + noise / 255.0, 1.0);
 }
 )";

@@ -20,8 +20,8 @@ public:
     // Adds the sky, and the clouds that are in front of the solid things. Afterwards OpenGL is ready for see-through
     // things: shaders give colours that are already multiplied by their alpha.
     void drawSky(const SceneView& view);
-    // Puts the picture on the screen. `flash` (0 to 1) reddens the edges.
-    void finish(const SceneView& view, float flash) const;
+    // Puts the picture on the screen. `flash` (0 to 1) reddens the edges, and `wet` (0 to 1) leaves water on the window.
+    void finish(const SceneView& view, float flash, float wet) const;
     // Gives a shader built on SCENE_GLSL everything it needs about the frame and the air.
     void apply(const GpuShader& shader, const SceneView& view) const;
 
@@ -30,9 +30,10 @@ private:
     void freeTargets();
     void setRays(const GpuShader& shader, const SceneView& view) const;
 
+    void drawDeep(const SceneView& view); // Instead of the sky, when the camera is under water.
     void resolve() const;
 
-    GpuShader weatherShader, airVolume, sky, clouds, cloudHistory, composite, present;
+    GpuShader weatherShader, airVolume, sky, clouds, cloudHistory, composite, present, deep, shafts;
     unsigned sunlight = 0, bounce = 0, volume = 0, noise = 0, weatherMap = 0;
     unsigned work = 0;                                        // Framebuffer for all the small passes.
     unsigned sceneBuffer = 0, sceneColor = 0, sceneDepth = 0; // With four samples per pixel.

@@ -19,6 +19,10 @@ constexpr float GRASS_SPACING = 0.5f;
 constexpr int GRASS_SQUARE_CELLS = 32;
 constexpr float GRASS_SQUARE = GRASS_SQUARE_CELLS * GRASS_SPACING;
 constexpr float GRASS_RANGE = 170.0f; // How far real blades of grass reach.
+constexpr float SEA_PLANT_RANGE = 620.0f; // How far corals and kelp reach.
+constexpr float SPLIT_RANGE = 4800.0f;    // Nearer than this, the sea is see-through.
+constexpr double SEA_SIGHT = 1900;        // Nothing further away is seen from under water.
+constexpr int FIRST_SEA_PLANT = 7;
 constexpr double FADE_IN = 0.45;      // Seconds in which a new tile takes over from the coarser one.
 
 const char* const DETAIL_NAMES[] = {"rockMap", "soilMap", "treeMap", "grassMap", "waterMap", "foliageMap"};
@@ -52,7 +56,7 @@ Mesh makeGrid(int quads) {
 } // namespace
 
 PlanetRenderer::PlanetRenderer()
-    : ground(TERRAIN_VERTEX_SHADER, TERRAIN_FRAGMENT_SHADER, "the ground"), trees(TREE_VERTEX_SHADER, TREE_FRAGMENT_SHADER, "trees"),
+    : ground(TERRAIN_VERTEX_SHADER, TERRAIN_FRAGMENT_SHADER, "the ground"), water(TERRAIN_VERTEX_SHADER, WATER_FRAGMENT_SHADER, "the sea"), trees(TREE_VERTEX_SHADER, TREE_FRAGMENT_SHADER, "trees"),
       grass(GRASS_VERTEX_SHADER, GRASS_FRAGMENT_SHADER, "grass") {
     const GpuShader detail(FULLSCREEN_VERTEX_SHADER, DETAIL_SHADER, "materials"), foliage(FULLSCREEN_VERTEX_SHADER, FOLIAGE_SHADER, "leaves");
     unsigned framebuffer = 0;
@@ -80,12 +84,14 @@ PlanetRenderer::PlanetRenderer()
     quarterPatch = makeGrid(PATCH_QUADS / 2);
     tuft = PlantBuilder::grassTuft();
     for (int kind = 1; kind <= int(std::size(plants)); ++kind)
-        plants[kind - 1] = {PlantBuilder::tree(kind), PlantBuilder::distantTree(kind), kind == 4 || kind == 6 ? BUSH_RANGE : TREE_RANGE};
+        plants[kind - 1] = {PlantBuilder::tree(kind), PlantBuilder::distantTree(kind), kind >= FIRST_SEA_PLANT ? SEA_PLANT_RANGE : kind == 4 || kind == 6 ? BUSH_RANGE : TREE_RANGE};
     trees.set("squareCells", TREE_SQUARE_CELLS);
     grass.set("squareCells", GRASS_SQUARE_CELLS);
     grass.set("grassRange", GRASS_RANGE);
     grass.set("grassSpacing", GRASS_SPACING);
-    for (const GpuShader* shader : {&ground, &trees}) shader->set("treeRange", TREE_RANGE);
+    for (const GpuShader* shader : {&ground, &water, &trees}) shader->set("treeRange", TREE_RANGE);
+    trees.set("seaRange", SEA_PLANT_RANGE);
+    water.set("splitRange", SPLIT_RANGE);
     glUseProgram(0);
 }
 
@@ -111,27 +117,38 @@ void PlanetRenderer::bindTile(const GpuShader& shader, const SceneView& view, co
     shader.texture("coverMap", SLOT_COVER, tile.cover);
 }
 
-void PlanetRenderer::drawPatch(const Mesh& mesh, const SceneView& view, const TerrainSystem& terrain, const Tile& tile, const TileKey& node, double x, double y) {
-    if (bound != &tile) {
-        bound = &tile;
-        bindTile(ground, view, tile);
-        const TileKey& k = tile.key;
-        const Tile* parent = k.level > 0 ? terrain.find({k.face, k.level - 1, k.x / 2, k.y / 2}) : &tile;
-        if (!parent) parent = &tile;
-        ground.texture("parentHeightMap", SLOT_PARENT_HEIGHT, parent->height);
-        ground.texture("parentSurfaceMap", SLOT_PARENT_SURFACE, parent->surface);
-        ground.set("parentPlace", Vector3{float(parent->key.u() - k.u()), float(parent->key.v() - k.v()), float(parent->key.size())});
-    }
-    const bool whole = node.level <= FINEST_LEVEL;
-    const float young = float(1 - std::clamp((GetTime() - tile.born) / FADE_IN, 0.0, 1.0));
-    ground.set("parentMix", Vector2{young, whole && node.level > 0 ? 1.0f : 0.0f});
-    ground.set("slideGrid", node.level > 0 ? 1.0f : 0.0f);
-    ground.set("patchReach", float(reachOf(node.size())));
-    ground.set("patchOrigin", Vector3{float(x - tile.key.u()), float(y - tile.key.v()), float(node.size() / PATCH_QUADS)});
-    drawVertices(mesh);
+void PlanetRenderer::addPatch(const Mesh& mesh, const SceneView& view, const Tile& tile, const TileKey& node, const TileKey& covered, double x, double y) {
+    const double away = TerrainSystem::distanceTo(covered, tile.low, tile.high, view.eye);
+    if (view.underSea() && away > SEA_SIGHT) return;
+    patches.push_back({&mesh, &tile, node, x, y, tile.low < 0 && (view.underSea() || away < SPLIT_RANGE)});
 }
 
-// Draws a node, splitting it where the viewer is close. Parts whose own tile has not been made yet are drawn with this
+void PlanetRenderer::drawPatches(const GpuShader& shader, const SceneView& view, const TerrainSystem& terrain, bool onlyWater) {
+    const Tile* bound = nullptr;
+    for (const Patch& p : patches) {
+        if (onlyWater && !p.split) continue;
+        if (bound != p.tile) {
+            bound = p.tile;
+            bindTile(shader, view, *bound);
+            const TileKey& k = bound->key;
+            const Tile* parent = k.level > 0 ? terrain.find({k.face, k.level - 1, k.x / 2, k.y / 2}) : bound;
+            if (!parent) parent = bound;
+            shader.texture("parentHeightMap", SLOT_PARENT_HEIGHT, parent->height);
+            shader.texture("parentSurfaceMap", SLOT_PARENT_SURFACE, parent->surface);
+            shader.set("parentPlace", Vector3{float(parent->key.u() - k.u()), float(parent->key.v() - k.v()), float(parent->key.size())});
+        }
+        const bool whole = p.node.level <= FINEST_LEVEL;
+        const float young = float(1 - std::clamp((GetTime() - bound->born) / FADE_IN, 0.0, 1.0));
+        shader.set("layer", onlyWater ? 2 : p.split ? 1 : 0);
+        shader.set("parentMix", Vector2{young, whole && p.node.level > 0 ? 1.0f : 0.0f});
+        shader.set("slideGrid", p.node.level > 0 ? 1.0f : 0.0f);
+        shader.set("patchReach", float(reachOf(p.node.size())));
+        shader.set("patchOrigin", Vector3{float(p.x - bound->key.u()), float(p.y - bound->key.v()), float(p.node.size() / PATCH_QUADS)});
+        drawVertices(*p.mesh);
+    }
+}
+
+// Finds what to draw of a node, splitting it where the viewer is close. Parts whose own tile has not been made yet are drawn with this
 // node's coarser grid and heights.
 void PlanetRenderer::drawNode(const TerrainSystem& terrain, const SceneView& view, const TileKey& node, const Tile& tile) {
     const double half = node.size() / 2, radius = length(view.eye);
@@ -150,28 +167,28 @@ void PlanetRenderer::drawNode(const TerrainSystem& terrain, const SceneView& vie
     const double left = node.u() - half, top = node.v() - half;
     const double childReach = reachOf(half);
     if (node.level == LAST_LEVEL || TerrainSystem::distanceTo(node, tile.low, tile.high, view.eye) > childReach) {
-        drawPatch(patch, view, terrain, tile, node, left, top);
+        addPatch(patch, view, tile, node, node, left, top);
         return;
     }
     for (int i = 0; i < 4; ++i) {
         const TileKey child{node.face, node.level + 1, node.x * 2 + i % 2, node.y * 2 + i / 2};
         const Tile* own = child.level <= FINEST_LEVEL ? terrain.find(child) : &tile;
         if (own && TerrainSystem::distanceTo(child, own->low, own->high, view.eye) < childReach) drawNode(terrain, view, child, *own);
-        else drawPatch(quarterPatch, view, terrain, tile, node, left + (i % 2) * half, top + (i / 2) * half);
+        else addPatch(quarterPatch, view, tile, node, child, left + (i % 2) * half, top + (i / 2) * half);
     }
 }
 
 void PlanetRenderer::drawTrees(const SceneView& view) {
     for (const Tile* tile : close) {
         bindTile(trees, view, *tile);
-        uint8_t any = 0;
-        for (const uint8_t kinds : tile->plantKinds) any |= kinds;
+        uint16_t any = 0;
+        for (const uint16_t kinds : tile->plantKinds) any |= kinds;
         if (!any) continue;
         // Where each square is, worked out once for all kinds of plants.
-        struct Square { Vector3 centre; float distance; int x, y; uint8_t kinds; };
+        struct Square { Vector3 centre; float distance; int x, y; uint16_t kinds; };
         std::vector<Square> squares;
         for (int y = 0; y < TREE_SQUARES; ++y) for (int x = 0; x < TREE_SQUARES; ++x) {
-            const uint8_t kinds = tile->plantKinds[size_t(y * TREE_SQUARES + x)];
+            const uint16_t kinds = tile->plantKinds[size_t(y * TREE_SQUARES + x)];
             if (!kinds) continue;
             const float h = tile->heights ? tile->heights->sample((x * 2 + 1) * TILE_QUADS / (TREE_SQUARES * 2), (y * 2 + 1) * TILE_QUADS / (TREE_SQUARES * 2)) : 0;
             const Vec3d up = directionOf({tile->key.face, tile->key.u() + (x + 0.5 - TREE_SQUARES / 2) * TREE_SQUARE, tile->key.v() + (y + 0.5 - TREE_SQUARES / 2) * TREE_SQUARE});
@@ -179,13 +196,14 @@ void PlanetRenderer::drawTrees(const SceneView& view) {
             if (view.sees(centre, TREE_SQUARE * 0.95f)) squares.push_back({centre, Vector3Length(centre), x, y, kinds});
         }
         for (int kind = 1; kind <= int(std::size(plants)); ++kind) {
-            if (!(any >> kind & 1)) continue;
+            const bool sea = kind >= FIRST_SEA_PLANT;
+            if (!(any >> kind & 1) || (sea && !view.underSea() && altitudeOf(view.eye) > 320)) continue;
             const Plant& plant = plants[kind - 1];
             trees.set("kind", kind);
             for (int solid = 0; solid < 2; ++solid) {
-                const float split = kind == 4 || kind == 6 ? LEAF_RANGE / 2 : LEAF_RANGE, nearest = solid ? split : 0.0f, furthest = solid ? plant.range : split;
+                const float split = kind == 4 || kind == 6 || sea ? LEAF_RANGE / 2 : LEAF_RANGE, nearest = solid ? split : 0.0f, furthest = solid ? plant.range : split;
                 trees.set("distances", Vector2{nearest, furthest});
-                trees.set("solid", int(solid && kind != 3)); // Palms keep their leaf pictures.
+                trees.set("solid", int((solid && kind != 3) || sea)); // Palms keep their leaf pictures.
                 const float radius = TREE_SQUARE * 0.95f; // The shader varies the distance per tree by 12%.
                 for (const Square& s : squares) {
                     if (!(s.kinds >> kind & 1) || s.distance - radius > furthest / 0.88f || s.distance + radius < nearest / 1.12f) continue;
@@ -210,30 +228,35 @@ void PlanetRenderer::drawGrass(const SceneView& view) {
             const double u = left + (x + 0.5) * GRASS_SQUARE, v = top + (y + 0.5) * GRASS_SQUARE;
             const float h = tile->heights->heightAt(u, v);
             const Vector3 centre = view.relative(directionOf({tile->key.face, u, v}) * (PLANET_RADIUS + h));
-            if (h < 0.5f || Vector3Length(centre) > GRASS_RANGE + GRASS_SQUARE || !view.sees(centre, GRASS_SQUARE)) continue;
+            if (std::fabs(h) < 0.5f || h < -40 || Vector3Length(centre) > GRASS_RANGE + GRASS_SQUARE || !view.sees(centre, GRASS_SQUARE)) continue;
             grass.set("squareCell", x * GRASS_SQUARE_CELLS, y * GRASS_SQUARE_CELLS);
             drawVertices(tuft, GRASS_SQUARE_CELLS * GRASS_SQUARE_CELLS);
         }
     }
 }
 
+void PlanetRenderer::useShared(const GpuShader& shader, const TerrainSystem& terrain, const SceneView& view, const AtmosphereRenderer& air) const {
+    air.apply(shader, view);
+    shader.texture("climateMap", SLOT_CLIMATE, terrain.climateMap(), GL_TEXTURE_CUBE_MAP);
+    shader.texture("regionMap", SLOT_REGION, terrain.regionMap(), GL_TEXTURE_CUBE_MAP);
+    shader.texture("featureMap", SLOT_FEATURE, terrain.featureMap(), GL_TEXTURE_CUBE_MAP);
+    for (int i = 0; i < 6; ++i) shader.texture(DETAIL_NAMES[i], SLOT_DETAIL + i, details[i]);
+}
+
 void PlanetRenderer::draw(const TerrainSystem& terrain, const SceneView& view, const AtmosphereRenderer& air, const std::vector<Vector4>& blobs) {
-    for (const GpuShader* shader : {&ground, &trees, &grass}) {
-        air.apply(*shader, view);
-        shader->texture("climateMap", SLOT_CLIMATE, terrain.climateMap(), GL_TEXTURE_CUBE_MAP);
-        shader->texture("regionMap", SLOT_REGION, terrain.regionMap(), GL_TEXTURE_CUBE_MAP);
-        shader->texture("featureMap", SLOT_FEATURE, terrain.featureMap(), GL_TEXTURE_CUBE_MAP);
-        for (int i = 0; i < 6; ++i) shader->texture(DETAIL_NAMES[i], SLOT_DETAIL + i, details[i]);
-    }
-    ground.texture("shipShadowMap", SLOT_SHIP_SHADOW, view.shipShadowMap);
-    ground.set("shipShadow", view.shipShadow);
-    ground.set("shipShadowOn", view.shipShadowMap ? 1.0f : 0.0f);
+    for (const GpuShader* shader : {&ground, &water, &trees, &grass}) useShared(*shader, terrain, view, air);
     const int count = std::min(int(blobs.size()), MOST_BLOBS);
-    ground.set("blobCount", count);
-    if (count) ground.set("blobs", blobs.data(), count);
+    for (const GpuShader* shader : {&ground, &water}) {
+        shader->texture("shipShadowMap", SLOT_SHIP_SHADOW, view.shipShadowMap);
+        shader->set("shipShadow", view.shipShadow);
+        shader->set("shipShadowOn", view.shipShadowMap ? 1.0f : 0.0f);
+        shader->set("blobCount", count);
+        if (count) shader->set("blobs", blobs.data(), count);
+    }
     glDisable(GL_CULL_FACE);
-    bound = nullptr;
+    patches.clear();
     for (int face = 0; face < 6; ++face) if (const Tile* root = terrain.find({face, 0, 0, 0})) drawNode(terrain, view, root->key, *root);
+    drawPatches(ground, view, terrain, false);
 
     // Plants only grow on the finest tiles. Look for those around the viewer, on neighbouring faces too.
     close.clear();
@@ -242,5 +265,20 @@ void PlanetRenderer::draw(const TerrainSystem& terrain, const SceneView& view, c
         drawTrees(view);
         drawGrass(view);
     }
+    glEnable(GL_CULL_FACE);
+}
+
+void PlanetRenderer::drawWater(const TerrainSystem& terrain, const SceneView& view, const AtmosphereRenderer& air, const FoamSpots& foam) {
+    if (std::none_of(patches.begin(), patches.end(), [](const Patch& p) { return p.split; })) return;
+    useShared(water, terrain, view, air);
+    water.texture("shipShadowMap", SLOT_SHIP_SHADOW, view.shipShadowMap);
+    const int count = int(std::min(foam.at.size(), size_t(40)));
+    water.set("foamCount", count);
+    if (count) { water.set("foamAt", foam.at.data(), count); water.set("foamSize", foam.size.data(), count); }
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    drawPatches(water, view, terrain, true);
+    glDisable(GL_BLEND);
     glEnable(GL_CULL_FACE);
 }

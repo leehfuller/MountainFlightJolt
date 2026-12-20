@@ -18,7 +18,7 @@ public:
         const std::vector<Reaper>& reapers;
         Texture2D map;
         Vec3d ship;
-        float shipSpeed;
+        float shipSpeed, floor; // `floor` is how far below the ship the ground is.
         bool help, boosted;
     };
     void say(std::string text, Color color) { message = std::move(text); messageColor = color; messageTime = 4; }
@@ -64,9 +64,10 @@ private:
         DrawRectangle(15, 15, 430, 184, PANEL);
         DrawText("MOUNTAIN FLIGHT  /  JOLT + RAYLIB", 27, 25, 20, BRIGHT);
         const double altitude = altitudeOf(s.ship);
-        const char* lines[] = {altitude < 20000 ? "ALTITUDE  %6.0f m" : "ALTITUDE  %6.1f km", "HEADING   %6.0f deg", "PITCH     %+6.1f deg", "BANK      %+6.1f deg", "SPEED     %6.0f m/s", "RESCUED   %6.0f"};
-        const double values[] = {altitude < 20000 ? altitude : altitude / 1000, s.flight.heading(), s.flight.pitch * RAD2DEG, s.flight.roll * RAD2DEG, s.flight.speed, double(s.objects.rescued())};
+        const char* lines[] = {altitude < 0 ? "DEPTH     %6.0f m" : altitude < 20000 ? "ALTITUDE  %6.0f m" : "ALTITUDE  %6.1f km", "HEADING   %6.0f deg", "PITCH     %+6.1f deg", "BANK      %+6.1f deg", "SPEED     %6.0f m/s", "RESCUED   %6.0f"};
+        const double values[] = {altitude < 0 ? -altitude : altitude < 20000 ? altitude : altitude / 1000, s.flight.heading(), s.flight.pitch * RAD2DEG, s.flight.roll * RAD2DEG, s.flight.speed, double(s.objects.rescued())};
         for (int i = 0; i < 6; ++i) DrawText(TextFormat(lines[i], values[i]), 27, 55 + i * 22, 18, i == 5 ? RESCUE : RAYWHITE);
+        if (altitude < 0) DrawText(TextFormat("SEA FLOOR %.0f m", s.floor), 262, 55, 18, {120, 200, 255, 255});
         if (s.boosted) DrawText("BOOST", 360, 143, 18, {254, 212, 102, 255});
     }
     void help() const {

@@ -100,6 +100,100 @@ class PlantBuilder {
             quad(k, static_cast<unsigned short>(k + 1), up, static_cast<unsigned short>(up + 1));
         }
     }
+    // A thin tapering branch. Unlike a trunk it takes the colour of the plant.
+    void limb(Vector3 from, Vector3 to, float r0, float r1, int sides, float shade0, float shade1) {
+        const Vector3 axis = Vector3Normalize(Vector3Subtract(to, from)), side = Vector3Normalize(Vector3CrossProduct(axis, std::fabs(axis.y) > 0.9f ? Vector3{1, 0, 0} : Vector3{0, 1, 0})), other = Vector3CrossProduct(axis, side);
+        const unsigned short first = static_cast<unsigned short>(positions.size());
+        for (int i = 0; i <= sides; ++i) {
+            const float a = 2 * PI * float(i) / float(sides);
+            const Vector3 n = Vector3Add(Vector3Scale(side, std::cos(a)), Vector3Scale(other, std::sin(a)));
+            vertex(Vector3Add(from, Vector3Scale(n, r0)), n, {float(i) * 0.1f, from.y * 0.1f}, shade0, 0, true);
+            vertex(Vector3Add(to, Vector3Scale(n, r1)), n, {float(i) * 0.1f, to.y * 0.1f}, shade1, 0, true);
+        }
+        for (int i = 0; i < sides; ++i) {
+            const auto k = static_cast<unsigned short>(first + i * 2);
+            quad(k, static_cast<unsigned short>(k + 2), static_cast<unsigned short>(k + 1), static_cast<unsigned short>(k + 3));
+        }
+    }
+    void fork(Vector3 from, Vector3 way, float length, float r, int splits, float spread, bool flat) {
+        const Vector3 to = Vector3Add(from, Vector3Scale(way, length));
+        const float tip = 1 - 0.14f * float(splits);
+        limb(from, to, r, r * 0.74f, splits > 1 ? 5 : 4, tip - 0.14f, tip);
+        if (!splits) return;
+        for (int i = 0; i < (flat ? 2 : 3); ++i) {
+            Vector3 next = Vector3Add(way, flat ? Vector3{(i ? spread : -spread) + random(-0.15f, 0.15f), random(-0.1f, 0.3f), random(-0.08f, 0.08f)} : Vector3{random(-spread, spread), random(0.05f, 0.5f), random(-spread, spread)});
+            fork(to, Vector3Normalize(next), length * random(0.70f, 0.95f), r * 0.72f, splits - 1, spread, flat);
+        }
+    }
+    void move(size_t first, Vector3 by, float scale) { for (size_t i = first; i < positions.size(); ++i) positions[i] = Vector3Add(Vector3Scale(positions[i], scale), by); }
+    // What grows in the sea: 7 kelp, 8 branching coral, 9 table coral, 10 brain coral, 11 sea fan, 12 tube sponge, 13 vent chimney.
+    void seaPlant(int kind, bool distant) {
+        if (kind == 7) {
+            for (int s = 0; s < (distant ? 3 : 5); ++s) {
+                const float a = float(s) * 2.4f, tall = random(17, 22), lean = random(0.8f, 2.0f);
+                const auto at = [&](float up) { return Vector3{std::cos(a) * (0.5f + lean * up) + 0.35f * std::sin(up * 7 + a), up * tall - 0.5f, std::sin(a) * (0.5f + lean * up) + 0.35f * std::cos(up * 6 + a)}; };
+                const int steps = distant ? 6 : 8;
+                const float wide = distant ? 0.75f : 0.07f;
+                int last = -1;
+                for (int i = 0; i <= steps; ++i) { // The stalk is a ribbon.
+                    const float up = float(i) / float(steps), w = distant ? wide * (i % 2 ? 1.2f : 0.6f) : wide; const Vector3 p = at(up);
+                    const int k = vertex(Vector3Subtract(p, {w * std::sin(a), 0, -w * std::cos(a)}), {std::cos(a), 0.4f, std::sin(a)}, {0.1f, up}, 0.45f + 0.5f * up, up * up, true);
+                    vertex(Vector3Add(p, {w * std::sin(a), 0, -w * std::cos(a)}), {std::cos(a), 0.4f, std::sin(a)}, {0.2f, up}, 0.45f + 0.5f * up, up * up, true);
+                    if (last >= 0) quad(static_cast<unsigned short>(last), static_cast<unsigned short>(last + 1), static_cast<unsigned short>(k), static_cast<unsigned short>(k + 1));
+                    last = k;
+                }
+                if (!distant) for (int i = 0; i < 24; ++i) { // Long leaves, which hang down a little.
+                    const float up = 0.08f + 0.92f * float(i) / 23, b = float(i) * 2.2f + a, reach = random(1.5f, 2.6f) * (up > 0.9f ? 1.4f : 1.0f);
+                    const Vector3 p = at(up), out{std::cos(b) * reach, random(-0.9f, 0.3f), std::sin(b) * reach}, side{-std::sin(b) * 0.20f, 0.12f, std::cos(b) * 0.20f}, n{std::cos(b) * 0.4f, 1, std::sin(b) * 0.4f};
+                    const float shade = 0.5f + 0.5f * up, sway = up * up;
+                    const auto middle = Vector3Add(p, Vector3Add(Vector3Scale(out, 0.5f), {0, 0.18f, 0}));
+                    const unsigned short k0 = vertex(p, n, {0.3f, up}, shade * 0.8f, sway, true), k1 = vertex(Vector3Subtract(middle, side), n, {0.4f, up}, shade, std::min(sway + 0.04f, 1.0f), true),
+                                         k2 = vertex(Vector3Add(middle, side), n, {0.5f, up}, shade, std::min(sway + 0.04f, 1.0f), true), k3 = vertex(Vector3Add(p, out), n, {0.6f, up}, shade, std::min(sway + 0.08f, 1.0f), true);
+                    quad(k0, k1, k2, k3);
+                }
+            }
+        } else if (kind == 8) {
+            for (int i = 0; i < (distant ? 4 : 7); ++i) {
+                const float a = float(i) * 2.4f, out = i ? 0.75f : 0.1f;
+                fork({std::cos(a) * out, -0.4f, std::sin(a) * out}, Vector3Normalize({std::cos(a) * 0.65f * out, 1, std::sin(a) * 0.65f * out}), 1.7f, distant ? 0.34f : 0.22f, distant ? 1 : 2, 0.75f, false);
+            }
+        } else if (kind == 9) {
+            const float plates[4][4] = {{0, 0, 0, 1}, {2.3f, 0.7f, 1.1f, 0.62f}, {-1.7f, 1.5f, 1.4f, 0.55f}, {-0.9f, -0.5f, -2.2f, 0.7f}};
+            for (int i = 0; i < (distant ? 2 : 4); ++i) {
+                const size_t first = positions.size();
+                stack({{0.9f, -0.6f}, {0.5f, 1.0f}, {2.6f, 2.0f}, {4.1f, 2.45f}, {4.2f, 2.62f}, {2.6f, 2.50f}, {0.05f, 2.42f}}, distant ? 8 : 18, {0, 1.2f, 0});
+                move(first, {plates[i][0], plates[i][1], plates[i][2]}, plates[i][3]);
+            }
+        } else if (kind == 10) {
+            const float heads[4][4] = {{0, 0, 0, 1}, {2.7f, -0.2f, 0.9f, 0.55f}, {-1.5f, -0.3f, 2.3f, 0.65f}, {-1.9f, -0.2f, -1.9f, 0.45f}};
+            for (int i = 0; i < (distant ? 2 : 4); ++i) {
+                const size_t first = positions.size();
+                stack({{1.9f, -0.5f}, {2.45f, 0.4f}, {2.5f, 1.1f}, {2.15f, 1.9f}, {1.35f, 2.45f}, {0.5f, 2.65f}, {0.02f, 2.68f}}, distant ? 8 : 20, {0, 0.5f, 0});
+                move(first, {heads[i][0], heads[i][1], heads[i][2]}, heads[i][3]);
+            }
+        } else if (kind == 11) {
+            for (int i = 0; i < (distant ? 1 : 2); ++i) {
+                const size_t first = positions.size();
+                fork({0, -0.3f, 0}, {0, 1, 0}, 1.35f, 0.16f, distant ? 3 : 5, 0.55f, true);
+                if (i) for (size_t k = first; k < positions.size(); ++k) { std::swap(positions[k].x, positions[k].z); std::swap(normals[k].x, normals[k].z); positions[k].x += 1.3f; positions[k].y *= 0.8f; }
+            }
+        } else if (kind == 12) {
+            for (int i = 0; i < (distant ? 3 : 7); ++i) {
+                const size_t first = positions.size();
+                stack({{0.35f, -0.4f}, {0.48f, 1.2f}, {0.62f, 2.7f}, {0.58f, 3.3f}, {0.40f, 3.3f}, {0.36f, 1.8f}}, distant ? 5 : 10, {0, 1, 0});
+                const float a = float(i) * 2.4f;
+                move(first, {std::cos(a) * 0.36f * float(i) * 0.6f, 0, std::sin(a) * 0.36f * float(i) * 0.6f}, random(0.55f, 1.25f));
+            }
+        } else {
+            const float stacks[3][4] = {{0, 0, 0, 1}, {2.4f, 0, 0.8f, 0.62f}, {-1.2f, 0, 2.0f, 0.45f}};
+            for (const auto& s : stacks) {
+                const size_t first = positions.size();
+                stack({{2.3f, -0.8f}, {1.7f, 1.4f}, {1.25f, 4.2f}, {1.35f, 5.6f}, {0.9f, 8.2f}, {1.0f, 9.2f}, {0.62f, 11.2f}, {0.36f, 11.2f}, {0.30f, 9.5f}}, distant ? 7 : 14, {0, 3, 0});
+                for (size_t k = first; k < positions.size(); ++k) uvs[k].y = positions[k].y / 11.2f;
+                move(first, {s[0], s[1], s[2]}, s[3] * 1.25f);
+            }
+        }
+    }
     Mesh upload() const {
         Mesh mesh{};
         mesh.vertexCount = int(positions.size());
@@ -121,9 +215,11 @@ class PlantBuilder {
     explicit PlantBuilder(uint32_t seed) : state(seed) {}
 
 public:
-    // Kinds are numbered as in the plant map: 1 conifer, 2 broadleaf, 3 palm, 4 bush, 5 acacia, 6 cactus.
+    // Kinds are numbered as in the plant map: 1 conifer, 2 broadleaf, 3 palm, 4 bush, 5 acacia, 6 cactus, and from 7 on
+    // what grows in the sea.
     static Mesh tree(int kind) {
         PlantBuilder b(uint32_t(kind) * 7919u);
+        if (kind >= 7) { b.seaPlant(kind, false); return b.upload(); }
         if (kind == 1) {
             b.trunk({0, -1, 0}, {0, 13.5f, 0}, 0.28f, 0.03f, 5);
             const int tiers = 17;
@@ -190,6 +286,7 @@ public:
     static Mesh distantTree(int kind) {
         if (kind == 3 || kind == 6) return tree(kind); // Simple enough already.
         PlantBuilder b(1);
+        if (kind >= 7) { b.seaPlant(kind, true); return b.upload(); }
         if (kind == 1) b.stack({{0.4f, 0.6f}, {3.6f, 1.3f}, {1.9f, 5.2f}, {2.8f, 5.6f}, {1.2f, 9.2f}, {1.9f, 9.6f}, {0.05f, 14.6f}}, 6, {0, 3, 0});
         else if (kind == 2) b.stack({{1.6f, 3.6f}, {4.3f, 6.2f}, {3.9f, 9.3f}, {0.2f, 11.6f}}, 6, {0, 5.5f, 0});
         else if (kind == 5) { b.trunk({0, -1, 0}, {0, 6.5f, 0}, 0.3f, 0.3f, 3); b.stack({{1.2f, 5.6f}, {5.4f, 6.8f}, {4.6f, 7.8f}, {0.3f, 8.5f}}, 7, {0, 5, 0}); }

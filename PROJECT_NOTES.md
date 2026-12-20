@@ -4,13 +4,19 @@
 
 `Game::frame` in `main.cpp` reads the keys, moves the ship with `FlightController`, advances `PhysicsWorld` in steps of 1/60 s, handles impacts and rescues, and draws. What is drawn lies between the last two physics steps, so motion stays smooth at any frame rate.
 
-Drawing order: `AtmosphereRenderer::begin`, all solid things, `drawSky` (sky, then clouds), all see-through things, `finish`, and the HUD.
+Drawing order: `AtmosphereRenderer::begin`, all solid things, `PlanetRenderer::drawWater` (it blends over what is below it and writes depth), `drawSky` (sky, then clouds; under water the deep and the rays of light instead), all see-through things, `finish`, and the HUD.
 
 ## Places and directions
 
 Planet space has its origin in the middle of the planet and uses doubles (`Vec3d`). `LocalFrame` has level axes at one place and is carried along with the ship without turning, so a straight course stays straight, even over a pole. Everything drawn is first made relative to the camera along those axes (`SceneView::relative`), and only then turned into floats.
 
 `FACES` in `geometry.h` defines the six sides of the cube. Equal steps on a face are equal angles, which keeps tile sizes alike.
+
+## Sea
+
+Tile heights below 0 are the sea floor (`TerrainSystem::floorAt`); `heightAt` gives 0 there. Near the viewer, a patch is drawn twice: the ground with its sea floor (`layer` 1) and later the water (`layer` 2). Further away one surface shows both (`layer` 0). From low above, the water turns opaque where it is seen very flat, because the floor behind it can be beyond the horizon and is then not drawn. `finish()` in `FINISH_GLSL` applies the loss of light in water to everything, so a new shader that uses it looks right under water too. The camera keeps 2.2 m away from the surface, so it is never half under water.
+
+Splashes, spray and bubbles keep no state per drop: the vertex shader works out each path from the number of the drop and the age of the burst. Sea animals do the same, so a school costs one draw call.
 
 ## Terrain
 

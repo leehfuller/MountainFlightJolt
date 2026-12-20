@@ -1,5 +1,5 @@
 // Things to bump into and to find: rolling boulders, crates and barrels, rock spires and radio masts, dust and sparks, and
-// the people who wait to be rescued.
+// the people who wait to be rescued. On the sea floor there are wrecks, drowned temples and arches of rock.
 #pragma once
 #include "atmosphere_renderer.h"
 #include "physics_world.h"
@@ -55,5 +55,5 @@ private:
     std::vector<Survivor> waiting;
     int saved = 0;
     GpuShader solid, glow;
-    Mesh rocks[4]{}, spires[3]{}, crate{}, barrel{}, pod{}, mast{}, card{};
+    Mesh rocks[4]{}, spires[3]{}, wrecks[2]{}, ruins[2]{}, arches[2]{}, crate{}, barrel{}, pod{}, mast{}, card{};
 };

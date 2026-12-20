@@ -130,6 +130,7 @@ float WeatherSystem::rainAt(Vec3d place) const { return float(smooth(0.36, 0.66,
 RainRenderer::RainRenderer() : drops(DROP_VERTEX_SHADER, DROP_FRAGMENT_SHADER, "rain"), bolt(BOLT_VERTEX_SHADER, BOLT_FRAGMENT_SHADER, "lightning") {}
 
 void RainRenderer::draw(const WeatherSystem& weather, const SceneView& view, const AtmosphereRenderer& air, Vec3d velocity, float dt) {
+    if (view.underSea()) return;
     static unsigned empty = 0; // The shaders make all the corners themselves.
     if (!empty) glGenVertexArrays(1, &empty);
     glDisable(GL_CULL_FACE);

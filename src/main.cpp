@@ -3,6 +3,7 @@
 #include "hud.h"
 #include "physics_world.h"
 #include "planet_renderer.h"
+#include "sea_life.h"
 #include "ship.h"
 #include "weather.h"
 
@@ -99,6 +100,9 @@ private:
     ShipModel ship;
     ReaperModel reaperModel;
     RainRenderer rain;
+    SeaLife seaLife;
+    WaterEffects water;
+    uint32_t worldSeed = 0;
     std::unique_ptr<World> world;
     FlightController flight;
     ChaseCamera chase;
@@ -119,10 +123,12 @@ private:
         chase.snap(flight);
         accumulator = 0;
         shake = flash = 0;
+        water.clear();
     }
     void newWorld() { // A different one every time.
         const double began = GetTime();
-        const uint32_t seed = randomSeed();
+        const uint32_t seed = worldSeed = randomSeed();
+        seaLife.clear();
         drawnWorld = nullptr;
         world.reset(); // First free the old world: two of them may not fit in graphics memory.
         world = std::make_unique<World>(seed);
@@ -157,16 +163,19 @@ private:
         if (settling > 0) { --settling; mouse = {}; }
         flight.update(mouse, IsMouseButtonDown(MOUSE_BUTTON_LEFT), IsMouseButtonDown(MOUSE_BUTTON_RIGHT), held(KEY_D, KEY_RIGHT) - held(KEY_A, KEY_LEFT), pair(KEY_UP, KEY_DOWN), dt);
         boosted = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-        const Vector3 wanted = flight.velocity({pair(KEY_E, KEY_Q), pair(KEY_SPACE, KEY_C), pair(KEY_W, KEY_S)}, boosted);
+        PhysicsWorld& physics = world->physics;
+        const bool underWater = altitudeOf(physics.ship()) < 0;
+        if (underWater) flight.drag(dt);
+        const Vector3 wanted = flight.velocity({pair(KEY_E, KEY_Q), pair(KEY_SPACE, KEY_C), pair(KEY_W, KEY_S)}, boosted, underWater);
         shipSpeed = Vector3Length(wanted);
 
-        PhysicsWorld& physics = world->physics;
         physics.stream(flight.frame.toPlanet(wanted));
         for (accumulator = std::min(accumulator + dt, 0.2); accumulator >= PhysicsWorld::STEP; accumulator -= PhysicsWorld::STEP) {
             world->reapers.step(physics, physics.ship(), float(PhysicsWorld::STEP));
             physics.step(flight.frame.toPlanet(wanted));
             flight.frame.moveTo(physics.ship());
         }
+        shake = std::max(shake, 0.55f * water.update(world->terrain, physics.ship(), flight.frame.toPlanet(wanted), flight.frame.toPlanet(flight.forward()), dt));
     }
 
     void events(float dt) {
@@ -187,6 +196,7 @@ private:
         }
         for (const Vec3d& place : world->reapers.takeHits()) {
             const double away = length(place - world->physics.ship());
+            if (world->terrain.floorAt(place) < -1) { if (away < 6000) water.splash(place, {}, 0.6f); continue; }
             world->objects.burst({Thing::Enemy, Thing::Ground, place, {}, 200}, 1);
             world->objects.burst({Thing::Enemy, Thing::Crate, place, {}, 200}, 1);
             if (away < 600) shake = std::max(shake, float(0.5 * (1 - away / 600)));
@@ -204,7 +214,7 @@ private:
         const ShipAxes axes{Vector3CrossProduct(nose, top), top, nose};
 
         // The camera works in metres relative to the ship.
-        Camera3D camera = chase.update(flight, {0, 0, 0}, shipSpeed, dt, [&](float x, float z) { return float(terrain.heightAt(place + frame.x * x + frame.z * z) - altitude); });
+        Camera3D camera = chase.update(flight, {0, 0, 0}, shipSpeed, dt, [&](float x, float z) { return float(terrain.floorAt(place + frame.x * x + frame.z * z) - altitude); });
         if (fromBridge) { // On the roof of the bridge, looking over the nose.
             camera.position = Vector3Add(Vector3Scale(nose, 8.0f), Vector3Scale(top, 6.2f));
             camera.target = Vector3Add(camera.position, nose);
@@ -217,6 +227,10 @@ private:
             camera.target = Vector3Add(camera.target, Vector3Scale(jolt, shake * Vector3Distance(camera.target, camera.position) * 0.012f));
             camera.position = Vector3Add(camera.position, Vector3Scale(jolt, shake * (fromBridge ? 0.1f : 0.7f)));
         }
+        // Once the ship has dived, the camera follows it under the waves.
+        if (altitude < -4) camera.position.y = std::min(camera.position.y, Lerp(16.0f, -2.2f, std::clamp(float(-4 - altitude) / 9, 0.0f, 1.0f)) - float(altitude));
+        // Waves break over a camera that is right on the surface, so it always stays a little above or below.
+        if (const double height = altitude + camera.position.y; std::fabs(height) < 2.2 && terrain.floorAt(place + frame.toPlanet(camera.position)) < -4) camera.position.y += float((height < 0 ? -2.2 : 2.2) - height);
         sunlight += (terrain.sunlightAt(place) - sunlight) * (1 - std::exp(-6 * dt));
         thrust += (std::sqrt(std::clamp(shipSpeed / FlightController::MAX_SPEED, 0.0f, 1.0f)) - thrust) * (1 - std::exp(-3 * dt));
 
@@ -231,6 +245,11 @@ private:
             if (Vector3Length(p) < 3000) shadows.insert(shadows.begin(), {p.x, p.y, p.z, 13});
         }
         ship.castShadow(view, at, axes);
+        // The searchlight comes on where the sun does not reach.
+        view.lampAt = Vector3Add(at, Vector3Add(Vector3Scale(nose, 17), Vector3Scale(top, -2)));
+        view.lampDir = Vector3Normalize(Vector3Subtract(nose, Vector3Scale(top, 0.10f)));
+        const float day = std::clamp(float(dot(normalize(place), SUN_DIRECTION)) * 3 + 0.3f, 0.0f, 1.0f);
+        view.lampPower = altitude < 0 ? 6.0f * std::clamp(float(-altitude) / 260 + (1 - day) * 0.8f - 0.10f, 0.0f, 1.0f) : 0.0f;
         world->weather.update(terrain, eye, dt);
         air.setWeather(world->weather, view, drawnWorld != world.get());
         drawnWorld = world.get();
@@ -240,14 +259,17 @@ private:
         ship.draw(view, air, at, axes, sunlight, thrust, false);
         for (const Reaper& r : reapers) reaperModel.draw(r, view, air);
         world->objects.draw(world->physics, view, air, planet.rockTexture(), between);
+        seaLife.draw(terrain, worldSeed, view, air, place, GetTime());
         planet.draw(terrain, view, air, shadows);
+        planet.drawWater(terrain, view, air, water.foam(view));
         air.drawSky(view);
         world->objects.drawGlow(world->physics, view, air, between);
         reaperModel.drawGlow(reapers, world->reapers.bolts(), view, air);
         ship.draw(view, air, at, axes, sunlight, thrust, true);
         rain.draw(world->weather, view, air, frame.toPlanet(Vector3Scale(nose, shipSpeed)), dt);
-        air.finish(view, flash);
-        hud.draw({view, flight, world->objects, world->weather, reapers, terrain.map(), place, shipSpeed, showHelp, boosted}, dt);
+        water.draw(view, air, dt);
+        air.finish(view, flash, water.wet());
+        hud.draw({view, flight, world->objects, world->weather, reapers, terrain.map(), place, shipSpeed, float(altitude - terrain.floorAt(place)), showHelp, boosted}, dt);
         EndDrawing();
     }
 };

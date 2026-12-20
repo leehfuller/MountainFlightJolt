@@ -30,6 +30,7 @@ in vec4 look;
 uniform sampler2D rockMap;
 uniform vec3 offset;
 uniform float sunlight;
+uniform float size;
 uniform float shown;   // Fades in from 0 to 1.
 uniform float blink;
 out vec4 finalColor;
@@ -47,9 +48,15 @@ void main() {
     } else {
         float dirt = texture(rockMap, local.xy / 5.0 + local.z * 0.13).b;
         color *= 0.65 + 0.6 * dirt;
+        if (size > 30.0 && radiusAt(worldPos) < PLANET) { // Wrecks and ruins are overgrown.
+            vec4 moss = texture(rockMap, local.xz / 23.0 + local.y * 0.07);
+            vec3 crust = moss.a < 0.45 ? vec3(0.10, 0.13, 0.045) : moss.a < 0.55 ? vec3(0.30, 0.13, 0.06) : vec3(0.26, 0.20, 0.10);
+            color = mix(color, crust * (0.4 + 1.2 * moss.b), smoothstep(0.42, 0.60, moss.b + 0.22 * dot(n, up)) * 0.85);
+        }
     }
     vec3 level = vec3(n.x, dot(n, up), n.z);
     vec3 light = color * lightOn(level, sunDir, max(dot(n, sunDir), 0.0) * sunlight, 0.55 + 0.45 * level.y);
+    light += color * lampOn(worldPos, n, lampAt - worldPos);
     if (look.a > 0.8) light = look.rgb * look.rgb * mix(0.25, 2.6, blink);
     finalColor = finish(light, worldPos);
 }
@@ -91,6 +98,7 @@ WorldObjects::WorldObjects(const TerrainSystem& t, uint32_t worldSeed)
     : terrain(t), random(worldSeed + 77), seed(worldSeed), solid(SOLID_VERTEX_SHADER, SOLID_FRAGMENT_SHADER, "things"), glow(GLOW_VERTEX_SHADER, GLOW_FRAGMENT_SHADER, "dust and beacons") {
     for (int i = 0; i < 4; ++i) rocks[i] = Props::rock(i);
     for (int i = 0; i < 3; ++i) spires[i] = Props::spire(i);
+    for (int i = 0; i < Props::RELICS; ++i) { wrecks[i] = Props::wreck(i).upload(); ruins[i] = Props::ruin(i).upload(); arches[i] = Props::arch(i).upload(); }
     crate = Props::crate(); barrel = Props::barrel(); pod = Props::pod(); mast = Props::mast();
     SolidBuilder b;
     b.quad({-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}, WHITE);
@@ -100,6 +108,7 @@ WorldObjects::WorldObjects(const TerrainSystem& t, uint32_t worldSeed)
 WorldObjects::~WorldObjects() {
     for (const Mesh& m : rocks) UnloadMesh(m);
     for (const Mesh& m : spires) UnloadMesh(m);
+    for (int i = 0; i < Props::RELICS; ++i) for (const Mesh& m : {wrecks[i], ruins[i], arches[i]}) UnloadMesh(m);
     for (const Mesh& m : {crate, barrel, pod, mast, card}) UnloadMesh(m);
 }
 
@@ -107,7 +116,7 @@ void WorldObjects::addItem(PhysicsWorld& physics, Thing thing, uint64_t tile, Ve
     if (items.size() >= MOST_ITEMS) return;
     const LocalFrame f = LocalFrame::at(up, northAt(up));
     const Matrix m{float(f.x.x), float(f.y.x), float(f.z.x), 0, float(f.x.y), float(f.y.y), float(f.z.y), 0, float(f.x.z), float(f.y.z), float(f.z.z), 0, 0, 0, 0, 1};
-    const Vec3d place = up * (PLANET_RADIUS + terrain.heightAt(up) + above);
+    const Vec3d place = up * (PLANET_RADIUS + terrain.floorAt(up) + above);
     const int body = physics.add(thing, {place, QuaternionMultiply(QuaternionFromMatrix(m), QuaternionFromAxisAngle({0, 1, 0}, turn))}, size, variant);
     if (body) items.push_back({body, thing, size, variant, tile, terrain.sunlightAt(place + up * double(size)), 0});
 }
@@ -129,7 +138,7 @@ void WorldObjects::fill(PhysicsWorld& physics, const Tile& tile) {
     for (int i = 0; i < (kind < 0.35f ? 16 : 7); ++i) { // Boulders lie on slopes, and roll down them.
         const Spot s = anywhere();
         const float size = 1.6f + 5.5f * std::pow(chance(), 2.5f), turn = chance() * 6;
-        if (s.height > 4 && s.slope > 0.22f && s.slope < 0.9f) addItem(physics, Thing::Boulder, id, s.up, size * 1.15, size, int(luck() % Props::ROCKS), turn);
+        if ((s.height > 4 || s.height < -12) && s.slope > 0.22f && s.slope < 0.9f) addItem(physics, Thing::Boulder, id, s.up, size * 1.15, size, int(luck() % Props::ROCKS), turn);
     }
     if (tall < 0.16f) for (int i = 0; i < 5; ++i) { // A group of rock spires.
         const Spot s = anywhere();
@@ -138,6 +147,36 @@ void WorldObjects::fill(PhysicsWorld& physics, const Tile& tile) {
     } else if (tall < 0.26f) {
         const Spot s = anywhere();
         if (s.height > 3 && s.slope < 0.2f) addItem(physics, Thing::Mast, id, s.up, 58, 60, 0, chance() * 6);
+    }
+    const Spot here = spot(tile.key.u(), tile.key.v());
+    if (here.height < -30) { // The sea floor.
+        const float what = chance();
+        const auto flat = [&](float room) { // A place that is level and deep enough.
+            Spot best{}; float least = 9;
+            for (int i = 0; i < 14; ++i) { const Spot s = anywhere(); if (s.height < -room && s.slope < least) { least = s.slope; best = s; } }
+            best.slope = least;
+            return best;
+        };
+        if (what < 0.17f) {
+            const Spot s = flat(45);
+            const float size = 48 + 14 * chance(), turn = chance() * 6;
+            if (s.slope < 0.30f) {
+                addItem(physics, Thing::Wreck, id, s.up, -size * 0.015, size, int(luck() % Props::RELICS), turn);
+                for (int i = 0; i < 10; ++i) { // Its cargo lies around it.
+                    const FacePoint at = onFace(tile.key.face, s.up);
+                    const Spot c = spot(at.u + (chance() - 0.5) * 110, at.v + (chance() - 0.5) * 110);
+                    const bool box = chance() < 0.6f;
+                    addItem(physics, box ? Thing::Crate : Thing::Barrel, id, c.up, 2.4 + (i > 6 ? 14 : 0), box ? 1.3f + chance() : 1.4f, 1, chance() * 6);
+                }
+            }
+        } else if (what < 0.29f) {
+            const Spot s = flat(40);
+            if (s.slope < 0.22f) addItem(physics, Thing::Ruin, id, s.up, 0.4, 40 + 18 * chance(), int(luck() % Props::RELICS), chance() * 6);
+        } else if (what < 0.60f) for (int i = 0; i < 1 + int(chance() * 2.5f); ++i) {
+            const Spot s = flat(90);
+            const float size = 40 + 36 * chance();
+            if (s.height < -size * 1.35f && s.slope < 0.8f) addItem(physics, Thing::Arch, id, s.up, 0, size, int(luck() % Props::RELICS), chance() * 6);
+        }
     }
     if (kind > 0.80f) { // Somebody's lost cargo.
         const double u = tile.key.u() + (chance() - 0.5) * 800, v = tile.key.v() + (chance() - 0.5) * 800;
@@ -185,7 +224,7 @@ bool WorldObjects::update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, fl
     if (shipSpeed < 2500 && altitudeOf(ship) < HIGHEST_GROUND + FILL_RANGE)
         for (const Tile* tile : terrain.finestNear(ship, FILL_RANGE))
             if (tile->heights && !filled.contains(tile->key.packed()) && physics.groundReady(directionOf({tile->key.face, tile->key.u(), tile->key.v()}))) fill(physics, *tile);
-    const auto tooFar = [&](int body) { const Vec3d p = physics.pose(body, 1).place; return length(p - ship) > KEEP_RANGE || !physics.groundReady(p) || altitudeOf(p) < terrain.heightAt(p) - 60; };
+    const auto tooFar = [&](int body) { const Vec3d p = physics.pose(body, 1).place; return length(p - ship) > KEEP_RANGE || !physics.groundReady(p) || altitudeOf(p) < terrain.floorAt(p) - 60; };
     std::erase_if(items, [&](Item& item) {
         item.age += dt;
         if (!tooFar(item.body)) return false;
@@ -231,17 +270,17 @@ bool WorldObjects::update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, fl
 }
 
 void WorldObjects::burst(const Impact& hit, float strength) {
-    const bool hard = hit.a != Thing::Ground && hit.b != Thing::Ground, water = !hard && terrain.heightAt(hit.place) <= 0;
+    const bool hard = hit.a != Thing::Ground && hit.b != Thing::Ground, deep = !hard && altitudeOf(hit.place) < -1;
     std::uniform_real_distribution<float> part(-1, 1);
     const Vector3 up = toFloat(normalize(hit.place));
-    const int dust = int(3 + 7 * strength), sparks = water ? 0 : int((hard ? 10 : 5) * strength);
+    const int dust = int(3 + 7 * strength), sparks = deep ? 0 : int((hard ? 10 : 5) * strength);
     for (int i = 0; i < dust + sparks && puffs.size() < MOST_PUFFS; ++i) {
         const bool spark = i >= dust;
         const Vector3 any{part(random), part(random), part(random)};
         const float push = spark ? 45.0f : 14.0f;
         const Vector3 v = Vector3Scale(Vector3Add(any, Vector3Scale(up, spark ? 0.9f : 0.6f)), push * (0.4f + strength));
         puffs.push_back({hit.place + toDouble(Vector3Scale(any, 4)), v, 0, spark ? 0.5f + 0.4f * std::fabs(any.x) : 1.2f + 1.2f * std::fabs(any.y), spark ? 0.35f : 5 + 9 * strength,
-                         spark ? paint(1, 0.62f, 0.22f) : water ? paint(0.80f, 0.86f, 0.90f) : paint(0.45f, 0.38f, 0.30f), spark});
+                         spark ? paint(1, 0.62f, 0.22f) : deep ? paint(0.42f, 0.40f, 0.34f) : paint(0.45f, 0.38f, 0.30f), spark});
     }
 }
 
@@ -250,8 +289,11 @@ Vec3d WorldObjects::podPlace(const PhysicsWorld& physics, const Survivor& s, dou
 void WorldObjects::draw(const PhysicsWorld& physics, const SceneView& view, const AtmosphereRenderer& air, unsigned rockTexture, double between) {
     air.apply(solid, view);
     solid.texture("rockMap", 0, rockTexture);
+    const bool under = view.underSea();
     const auto show = [&](const Mesh& mesh, const Pose& pose, float size, float sunlight, float shown) {
         const Vector3 at = view.relative(pose.place);
+        const double high = altitudeOf(pose.place) + size;
+        if (under ? Vector3Length(at) > 1500 : high < -70) return; // Lost in the blue.
         if (Vector3Length(at) > SIGHT * std::max(size / 8, 1.0f) || !view.sees(at, size * 1.6f)) return;
         const auto axis = [&](Vector3 v) { return view.frame.toLocal(toDouble(Vector3RotateByQuaternion(v, pose.turn))); };
         solid.set("axes", axis({1, 0, 0}), axis({0, 1, 0}), axis({0, 0, 1}));
@@ -265,7 +307,8 @@ void WorldObjects::draw(const PhysicsWorld& physics, const SceneView& view, cons
     const float beat = std::fmod(view.time, 1.6f) < 0.5f ? 1.0f : 0.0f;
     solid.set("blink", beat);
     for (const Item& item : items) {
-        const Mesh& mesh = item.thing == Thing::Boulder ? rocks[item.variant] : item.thing == Thing::Spire ? spires[item.variant] : item.thing == Thing::Crate ? crate : item.thing == Thing::Barrel ? barrel : mast;
+        const Mesh& mesh = item.thing == Thing::Boulder ? rocks[item.variant] : item.thing == Thing::Spire ? spires[item.variant] : item.thing == Thing::Crate ? crate : item.thing == Thing::Barrel ? barrel
+                         : item.thing == Thing::Wreck ? wrecks[item.variant] : item.thing == Thing::Ruin ? ruins[item.variant] : item.thing == Thing::Arch ? arches[item.variant] : mast;
         show(mesh, physics.pose(item.body, between), item.size, item.sunlight, std::min(item.age / 0.8f, 1.0f));
     }
     solid.set("blink", 0.6f + 0.4f * std::sin(view.time * 5));
@@ -312,7 +355,7 @@ std::vector<Vector4> WorldObjects::shadows(const PhysicsWorld& physics, const Sc
     const auto add = [&](const Vector3 at, float radius) { if (Vector3Length(at) < 1100) blobs.push_back({at.x, at.y, at.z, radius}); };
     for (const Item& item : items) {
         const Pose pose = physics.pose(item.body, between);
-        if (item.thing == Thing::Mast) continue;
+        if (item.thing == Thing::Mast || item.thing == Thing::Wreck || item.thing == Thing::Ruin || item.thing == Thing::Arch) continue;
         if (item.thing == Thing::Spire) { // Several balls, thinner towards the top.
             const Vec3d up = normalize(pose.place);
             for (int i = 0; i < 3; ++i) add(view.relative(pose.place + up * (item.size * (-0.55 + 0.5 * i))), item.size * (0.25f - 0.06f * float(i)));

@@ -15,12 +15,15 @@
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/ScaledShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <utility>
 
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -61,7 +64,7 @@ Vec3d tileMiddle(const TileKey& key) { return directionOf({key.face, key.u(), ke
 LocalFrame tileFrame(const TileKey& key) { return LocalFrame::at(tileMiddle(key), FACES[key.face].north); }
 
 // A height field on the plane that touches the planet in the middle of the tile. Its heights bend down with the planet.
-// Each sample is the highest of the ground around it, so that no thin spire is missed. The sea is solid too.
+// Each sample is the highest of the ground around it, so that no thin spire is missed.
 GroundShape makeGround(const TileHeights& tile) {
     const TileKey& key = tile.key;
     const LocalFrame frame = tileFrame(key);
@@ -85,7 +88,7 @@ GroundShape makeGround(const TileHeights& tile) {
             inside = gx > -5 && gy > -5 && gx < TILE_QUADS + 5 && gy < TILE_QUADS + 5; // The next tile covers the rest.
             if (!inside) break;
             const int cx = int(std::lround(gx)), cy = int(std::lround(gy));
-            h = 0;
+            h = HEIGHT_LOW;
             for (int b = -1; b <= 1; ++b) for (int a = -1; a <= 1; ++a) h = std::max(h, double(tile.sample(cx + a, cy + b)));
         }
         if (inside) heights[size_t(j) * GROUND_SAMPLES + size_t(i)] = float(std::sqrt((PLANET_RADIUS + h) * (PLANET_RADIUS + h) - across) - PLANET_RADIUS);
@@ -119,7 +122,7 @@ void setUpJolt() { static const JoltSetup once; }
 } // namespace
 
 struct PhysicsWorld::Inside final : JPH::ContactListener {
-    struct Item { JPH::BodyID body; Pose before; Thing thing; };
+    struct Item { JPH::BodyID body; Pose before; Thing thing; float size, buoyancy; }; // It floats if the buoyancy is above 1.
 
     const TerrainSystem& terrain;
     BroadLayers broadLayers;
@@ -132,6 +135,7 @@ struct PhysicsWorld::Inside final : JPH::ContactListener {
     JPH::BodyID ship;
     Vec3d shipBefore;
     std::unordered_map<int, Item> items;
+    std::map<std::pair<Thing, int>, JPH::Ref<JPH::ShapeSettings>> relics;
     int nextItem = 1;
 
     std::unordered_map<uint64_t, std::pair<JPH::BodyID, TileKey>> ground;
@@ -294,13 +298,19 @@ void PhysicsWorld::step(Vec3d velocity) {
     in->shiftOrigin();
     const Vec3d at = ship();
     in->shipBefore = at;
-    for (auto& [id, item] : in->items) item.before = in->poseOf(item.body);
-    in->system.SetGravity(jolt(toFloat(normalize(at) * -GRAVITY)));
+    const JPH::Vec3 gravity = jolt(toFloat(normalize(at) * -GRAVITY));
+    for (auto& [id, item] : in->items) {
+        item.before = in->poseOf(item.body);
+        if (item.buoyancy <= 0 || altitudeOf(item.before.place) > item.size * 2 || !in->bodies().IsActive(item.body)) continue;
+        const Vec3d up = normalize(item.before.place);
+        in->bodies().ApplyBuoyancyImpulse(item.body, in->local(up * PLANET_RADIUS), jolt(toFloat(up)), item.buoyancy, 0.6f, 0.25f, JPH::Vec3::sZero(), gravity, float(STEP));
+    }
+    in->system.SetGravity(gravity);
     in->bodies().SetLinearVelocity(in->ship, jolt(toFloat(velocity)));
     in->system.Update(float(STEP), 1, &in->allocator, &in->jobs);
     // A safety net: in a narrow gap, or where the ground has not arrived yet, the ship can end up below it. Put it back.
     const Vec3d now = ship();
-    const double surface = in->terrain.heightAt(now);
+    const double surface = in->terrain.floorAt(now);
     if (altitudeOf(now) < surface) {
         in->bodies().SetPosition(in->ship, in->local(normalize(now) * (PLANET_RADIUS + surface + SHIP_RADIUS)), JPH::EActivation::Activate);
         ++rescues;
@@ -317,14 +327,24 @@ int PhysicsWorld::add(Thing thing, const Pose& pose, float size, int variant) {
     else if (thing == Thing::Pod) shape = new JPH::CapsuleShapeSettings(size * Props::POD_LENGTH, size);
     else if (thing == Thing::Mast) shape = new JPH::BoxShapeSettings(JPH::Vec3(size * Props::MAST_WIDTH, size, size * Props::MAST_WIDTH));
     else if (thing == Thing::Enemy) shape = new JPH::SphereShapeSettings(size);
+    else if (thing == Thing::Wreck || thing == Thing::Ruin || thing == Thing::Arch) { // Hollow, so every wall counts.
+        JPH::Ref<JPH::ShapeSettings>& made = in->relics[{thing, variant}]; // Made once, and then used in every size.
+        if (!made) {
+            const std::vector<Vector3> corners = (thing == Thing::Wreck ? Props::wreck(variant) : thing == Thing::Ruin ? Props::ruin(variant) : Props::arch(variant)).corners();
+            JPH::TriangleList triangles;
+            for (size_t i = 0; i + 2 < corners.size(); i += 3) triangles.push_back(JPH::Triangle(jolt(corners[i]), jolt(corners[i + 1]), jolt(corners[i + 2])));
+            made = new JPH::MeshShapeSettings(std::move(triangles));
+        }
+        shape = new JPH::ScaledShapeSettings(made, JPH::Vec3::sReplicate(size));
+    }
     else {
         JPH::Array<JPH::Vec3> points;
         for (const Vector3 p : thing == Thing::Spire ? Props::spirePoints(variant) : Props::rockPoints(variant)) points.push_back(jolt(Vector3Scale(p, size)));
         shape = new JPH::ConvexHullShapeSettings(points, 0.03f * size);
     }
     const JPH::ShapeSettings::ShapeResult result = shape->Create();
-    if (result.HasError()) return 0;
-    const bool still = thing == Thing::Spire || thing == Thing::Mast, enemy = thing == Thing::Enemy;
+    if (result.HasError()) { TraceLog(LOG_WARNING, "PHYSICS: No shape for thing %d: %s", int(thing), result.GetError().c_str()); return 0; }
+    const bool still = thing == Thing::Spire || thing == Thing::Mast || thing == Thing::Wreck || thing == Thing::Ruin || thing == Thing::Arch, enemy = thing == Thing::Enemy;
     JPH::BodyCreationSettings settings(result.Get(), in->local(pose.place), jolt(pose.turn),
         still ? JPH::EMotionType::Static : enemy ? JPH::EMotionType::Kinematic : JPH::EMotionType::Dynamic, still ? Layers::STILL : Layers::MOVING);
     settings.mUserData = JPH::uint64(thing);
@@ -335,7 +355,8 @@ int PhysicsWorld::add(Thing thing, const Pose& pose, float size, int variant) {
     settings.mMaxLinearVelocity = enemy ? FlightController::MAX_SPEED : 900.0f;
     const JPH::BodyID body = in->bodies().CreateAndAddBody(settings, still ? JPH::EActivation::DontActivate : JPH::EActivation::Activate);
     if (body.IsInvalid()) return 0;
-    in->items[in->nextItem] = {body, pose, thing};
+    const bool cargo = thing == Thing::Crate || thing == Thing::Barrel;
+    in->items[in->nextItem] = {body, pose, thing, size, still || enemy ? 0.0f : thing == Thing::Pod ? 2.0f : cargo && variant == 0 ? 1.5f : cargo ? 0.6f : 0.4f};
     return in->nextItem++;
 }
 

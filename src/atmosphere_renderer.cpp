@@ -23,7 +23,8 @@ unsigned makeTexture3D(int width, int height, int depth, int internal, unsigned 
 
 AtmosphereRenderer::AtmosphereRenderer()
     : weatherShader(FULLSCREEN_VERTEX_SHADER, WEATHER_SHADER, "the weather"), airVolume(FULLSCREEN_VERTEX_SHADER, AIR_VOLUME_SHADER, "the air"), sky(FULLSCREEN_VERTEX_SHADER, SKY_SHADER, "the sky"),
-      clouds(FULLSCREEN_VERTEX_SHADER, CLOUD_SHADER, "the clouds"), cloudHistory(FULLSCREEN_VERTEX_SHADER, CLOUD_HISTORY_SHADER, "the sharp clouds"), composite(FULLSCREEN_VERTEX_SHADER, COMPOSITE_SHADER, "the clouds in front"), present(FULLSCREEN_VERTEX_SHADER, PRESENT_SHADER, "the final picture") {
+      clouds(FULLSCREEN_VERTEX_SHADER, CLOUD_SHADER, "the clouds"), cloudHistory(FULLSCREEN_VERTEX_SHADER, CLOUD_HISTORY_SHADER, "the sharp clouds"), composite(FULLSCREEN_VERTEX_SHADER, COMPOSITE_SHADER, "the clouds in front"), present(FULLSCREEN_VERTEX_SHADER, PRESENT_SHADER, "the final picture"),
+      deep(FULLSCREEN_VERTEX_SHADER, DEEP_SHADER, "the deep sea"), shafts(FULLSCREEN_VERTEX_SHADER, SHAFT_SHADER, "rays of light in the sea") {
     const GpuShader sunlightShader(FULLSCREEN_VERTEX_SHADER, SUNLIGHT_SHADER, "sunlight"), bounceShader(FULLSCREEN_VERTEX_SHADER, BOUNCE_SHADER, "scattered light"),
         noiseShader(FULLSCREEN_VERTEX_SHADER, CLOUD_NOISE_SHADER, "cloud shapes");
     sunlight = makeTexture2D(512, 64, GL_RGBA16F, GL_RGBA, GL_FLOAT);
@@ -142,12 +143,17 @@ void AtmosphereRenderer::apply(const GpuShader& shader, const SceneView& view) c
     shader.set("cloudTurn", cloudTurn);
     shader.set("cloudTime", cloudTime);
     shader.set("lightning", lightning);
+    const float warm = float(std::clamp(1.15 - 1.9 * std::pow(view.eye.y / length(view.eye), 2), 0.0, 1.0)); // Blue-green in the tropics.
+    shader.set("seaTint", Vector3Lerp({0.010f, 0.052f, 0.078f}, {0.011f, 0.088f, 0.100f}, warm));
+    shader.set("lampAt", view.lampAt);
+    shader.set("lampDir", view.lampDir);
+    shader.set("lampPower", view.lampPower);
 }
 
 void AtmosphereRenderer::setWeather(const WeatherSystem& weather, const SceneView& view, bool newWorld) {
     cloudTurn = {float(std::cos(weather.turned())), float(std::sin(weather.turned()))};
     cloudTime = float(weather.time());
-    keepClouds = newWorld || length(view.eye - lastView.eye) > 1500 ? 0.0f : 1.0f;
+    keepClouds = newWorld || lastView.underSea() || length(view.eye - lastView.eye) > 1500 ? 0.0f : 1.0f;
     lightning = 0;
     for (size_t i = 0; i < 6; ++i) {
         flashes[i] = {0, 0, 0, 0};
@@ -211,7 +217,10 @@ void AtmosphereRenderer::begin(const SceneView& view) {
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_TRUE);
     glEnable(GL_CULL_FACE);
-    glClearColor(0, 0, 0, 1);
+    // What is behind the waves where nothing solid is: the sky from below, and deep water from above.
+    const bool under = view.underSea();
+    const float day = std::clamp((float(dot(normalize(view.eye), SUN_DIRECTION)) + 0.14f) / 0.4f, 0.08f, 1.0f);
+    glClearColor((under ? 0.50f : 0.08f) * day, (under ? 0.72f : 0.25f) * day, (under ? 0.86f : 0.31f) * day, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 }
 
@@ -221,7 +230,26 @@ void AtmosphereRenderer::resolve() const {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, plainBuffer);
     glBlitFramebuffer(0, 0, width, height, 0, 0, width, height, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 }
+void AtmosphereRenderer::drawDeep(const SceneView& view) {
+    apply(deep, view);
+    setRays(deep, view);
+    glDisable(GL_CULL_FACE);
+    glDepthMask(GL_FALSE);
+    drawFullscreen();
+    resolve();
+    glBindFramebuffer(GL_FRAMEBUFFER, sceneBuffer);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_DEPTH_TEST);
+    apply(shafts, view);
+    setRays(shafts, view);
+    shafts.texture("depthMap", 1, plainDepth);
+    drawFullscreen();
+    glEnable(GL_DEPTH_TEST);
+    lastView = view;
+}
 void AtmosphereRenderer::drawSky(const SceneView& view) {
+    if (view.underSea()) { drawDeep(view); return; }
     apply(sky, view);
     setRays(sky, view);
     glDisable(GL_CULL_FACE);
@@ -270,7 +298,7 @@ void AtmosphereRenderer::drawSky(const SceneView& view) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
-void AtmosphereRenderer::finish(const SceneView& view, float flash) const {
+void AtmosphereRenderer::finish(const SceneView& view, float flash, float wet) const {
     resolve();
     glDepthMask(GL_TRUE);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -280,6 +308,8 @@ void AtmosphereRenderer::finish(const SceneView& view, float flash) const {
     present.texture("sceneMap", 0, plainColor);
     present.set("screen", Vector2{float(view.width), float(view.height)});
     present.set("flash", flash);
+    present.set("wet", wet);
+    present.set("time", std::fmod(view.time, 600.0f));
     drawFullscreen();
     restoreRaylibState(SLOT_COUNT);
     glEnable(GL_BLEND);
