@@ -50,6 +50,7 @@ public:
         glBindTexture(target, id);
         glActiveTexture(GL_TEXTURE0);
     }
+    // Names are written in the code, so their address is enough to know them again. That is much faster than comparing text.
     int at(const char* name) const {
         const auto found = places.find(name);
         if (found != places.end()) return found->second;
@@ -58,7 +59,7 @@ public:
 
 private:
     Shader shader{};
-    mutable std::unordered_map<std::string, int> places;
+    mutable std::unordered_map<const char*, int> places;
 };
 
 // Covers the whole target with one triangle at the far end of the depth range.

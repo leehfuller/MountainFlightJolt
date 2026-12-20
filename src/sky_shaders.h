@@ -630,13 +630,14 @@ float depthAt(ivec2 p) { return 20.0 * texelFetch(depthMap, clamp(p, ivec2(0), i
 vec4 history(vec2 p) { // Catmull-Rom, which stays sharp when it is done again every frame.
     vec2 middle = floor(p - 0.5) + 0.5, f = p - middle;
     vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
-    vec2 w = w1 + w2, a = (middle - 1.0) / screen, b = (middle + w2 / w) / screen, c = (middle + 2.0) / screen;
+    vec2 w = w1 + w2, size = vec2(textureSize(historyMap, 0)), last = screen - 0.5; // The picture may fill only a part of the texture.
+    vec2 a = clamp(middle - 1.0, vec2(0.5), last) / size, b = clamp(middle + w2 / w, vec2(0.5), last) / size, c = min(middle + 2.0, last) / size;
     vec4 sum = textureLod(historyMap, b, 0.0) * w.x * w.y + textureLod(historyMap, vec2(b.x, a.y), 0.0) * w.x * w0.y + textureLod(historyMap, vec2(b.x, c.y), 0.0) * w.x * w3.y
              + textureLod(historyMap, vec2(a.x, b.y), 0.0) * w0.x * w.y + textureLod(historyMap, vec2(c.x, b.y), 0.0) * w3.x * w.y;
     return max(sum / (w.x * w.y + w.x * w0.y + w.x * w3.y + w0.x * w.y + w3.x * w.y), 0.0);
 }
 void main() {
-    ivec2 pixel = ivec2(gl_FragCoord.xy), cell = pixel / 2, last = textureSize(cloudMap, 0) - 1;
+    ivec2 pixel = ivec2(gl_FragCoord.xy), cell = pixel / 2, last = (ivec2(screen) + 1) / 2 - 1;
     float here = depthAt(pixel), total = 0.0, weights = 0.0, far = 0.0, farTotal = 0.0;
     vec4 now = vec4(0.0), mean = vec4(0.0), square = vec4(0.0);
     for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
@@ -702,7 +703,7 @@ void main() {
 static const char* const PRESENT_SHADER = R"(#version 330
 uniform sampler2D sceneMap;
 uniform float wet, time; // Water runs down the window after a dive.
-uniform vec2 screen;
+uniform vec2 screen, window; // The size of the scene, and of the window that it is stretched to.
 uniform float flash; // Reddens the edges after an impact.
 uniform vec4 sunAt;  // The sun in pixels, the size of its disc, and how much it dazzles.
 out vec4 finalColor;
@@ -726,24 +727,32 @@ vec3 glare(vec2 pixel) {
     }
     return light * seen;
 }
+vec3 stretched(vec2 p) { // Catmull-Rom, which looks sharper than blending the nearest pixels.
+    vec2 middle = floor(p - 0.5) + 0.5, f = p - middle;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w = w1 + w2, size = vec2(textureSize(sceneMap, 0)), last = screen - 0.5; // The picture may fill only a part of the texture.
+    vec2 a = clamp(middle - 1.0, vec2(0.5), last) / size, b = clamp(middle + w2 / w, vec2(0.5), last) / size, c = min(middle + 2.0, last) / size;
+    vec3 sum = textureLod(sceneMap, b, 0.0).rgb * w.x * w.y + textureLod(sceneMap, vec2(b.x, a.y), 0.0).rgb * w.x * w0.y + textureLod(sceneMap, vec2(b.x, c.y), 0.0).rgb * w.x * w3.y
+             + textureLod(sceneMap, vec2(a.x, b.y), 0.0).rgb * w0.x * w.y + textureLod(sceneMap, vec2(c.x, b.y), 0.0).rgb * w3.x * w.y;
+    return clamp(sum / (w.x * w.y + w.x * w0.y + w.x * w3.y + w0.x * w.y + w3.x * w.y), 0.0, 1.0);
+}
 void main() {
-    vec2 s = gl_FragCoord.xy / screen * 2.0 - 1.0;
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    vec2 at = gl_FragCoord.xy * screen / window, s = at / screen * 2.0 - 1.0;
     if (wet > 0.01) {
         vec2 shift = vec2(sin(s.y * 9.0 + time * 5.0) + sin(s.y * 23.0 - time * 7.0 + s.x * 6.0), sin(s.x * 11.0 + s.y * 5.0 + time * 4.0)) * 5.0 * smoothstep(0.55, 1.0, wet);
         for (int k = 0; k < 2; ++k) { // Drops, each in its own cell, slide down and dry up.
-            vec2 size = screen.y * (k == 0 ? vec2(0.10, 0.22) : vec2(0.045, 0.08)), q = gl_FragCoord.xy / size; q.x += float(k) * 0.37;
+            vec2 size = screen.y * (k == 0 ? vec2(0.10, 0.22) : vec2(0.045, 0.08)), q = at / size; q.x += float(k) * 0.37;
             float column = fract(sin(floor(q.x) * 91.7 + float(k) * 17.0) * 4375.5); q.y += time * (0.15 + 0.9 * column) * (k == 0 ? 1.0 : 0.15) + column * 7.0;
             vec2 cell = floor(q), r = fract(sin(vec2(dot(cell, vec2(127.1, 311.7)), dot(cell, vec2(269.5, 183.3)))) * 43758.5453);
             vec2 d = (fract(q) - 0.25 - 0.5 * r) * size / size.x; d.y *= d.y > 0.0 ? 0.55 : 1.0; // Pointed at the top.
             float radius = (0.10 + 0.13 * r.x) * smoothstep(r.y * 0.85, r.y * 0.85 + 0.2, wet), far = length(d) / max(radius, 0.001);
             if (far < 1.0) shift -= d / max(radius, 0.001) * far * screen.y * (k == 0 ? 0.075 : 0.035);
         }
-        pixel = clamp(pixel + ivec2(shift), ivec2(0), ivec2(screen) - 1);
+        at = clamp(at + shift, vec2(0.5), screen - 0.5);
     }
     // The picture has finer steps of colour than a screen. A little noise hides the steps.
     float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
-    vec3 picture = texelFetch(sceneMap, pixel, 0).rgb; picture = 1.0 - (1.0 - picture) * (1.0 - min(glare(gl_FragCoord.xy), 1.0));
+    vec3 picture = screen == window ? texelFetch(sceneMap, ivec2(at), 0).rgb : stretched(at); picture = 1.0 - (1.0 - picture) * (1.0 - min(glare(gl_FragCoord.xy * screen / window), 1.0));
     finalColor = vec4(mix(picture, vec3(0.75, 0.06, 0.03), flash * smoothstep(0.5, 1.7, dot(s, s)) * 0.8) + noise / 255.0, 1.0);
 }
 )";

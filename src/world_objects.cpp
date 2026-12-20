@@ -4,6 +4,7 @@
 
 namespace {
 constexpr double FILL_RANGE = 2000, KEEP_RANGE = 2900;
+constexpr double FILL_TIME = 0.0012; // Seconds per frame for putting things on new ground.
 constexpr size_t MOST_ITEMS = 420, MOST_PUFFS = 160;
 constexpr float SIGHT = 3200; // Things further away than this are too small to draw, except tall ones.
 
@@ -222,9 +223,17 @@ const Survivor* WorldObjects::nearestSurvivor(Vec3d ship) const {
 
 bool WorldObjects::update(PhysicsWorld& physics, Vec3d ship, float shipSpeed, float dt) {
     // New things only where the ground is already solid, or they would fall through it.
-    if (shipSpeed < 2500 && altitudeOf(ship) < HIGHEST_GROUND + FILL_RANGE)
-        for (const Tile* tile : terrain.finestNear(ship, FILL_RANGE))
-            if (tile->heights && !filled.contains(tile->key.packed()) && physics.groundReady(directionOf({tile->key.face, tile->key.u(), tile->key.v()}))) fill(physics, *tile);
+    if (shipSpeed < 2500 && altitudeOf(ship) < HIGHEST_GROUND + FILL_RANGE) {
+        std::vector<std::pair<double, const Tile*>> bare;
+        for (const Tile* tile : terrain.finestNear(ship, FILL_RANGE)) {
+            const Vec3d up = directionOf({tile->key.face, tile->key.u(), tile->key.v()});
+            if (tile->heights && !filled.contains(tile->key.packed()) && physics.groundReady(up)) bare.push_back({length(up * length(ship) - ship), tile});
+        }
+        std::sort(bare.begin(), bare.end());
+        // The nearest first, and only a little per frame. The rest can wait for the next ones.
+        const double began = GetTime();
+        for (const auto& [away, tile] : bare) { fill(physics, *tile); if (GetTime() - began > FILL_TIME) break; }
+    }
     const auto tooFar = [&](int body) { const Vec3d p = physics.pose(body, 1).place; return length(p - ship) > KEEP_RANGE || !physics.groundReady(p) || altitudeOf(p) < terrain.floorAt(p) - 60; };
     std::erase_if(items, [&](Item& item) {
         item.age += dt;
@@ -336,7 +345,7 @@ void WorldObjects::drawGlow(const PhysicsWorld& physics, const SceneView& view, 
         glow.set("upwards", Vector3Scale(rise, tall));
         drawVertices(card);
     }
-    const Vector3 right = Vector3Normalize(Vector3CrossProduct(view.forward, view.camera.up)), up = Vector3CrossProduct(right, view.forward);
+    const Vector3 right = view.right, up = view.up;
     for (const Puff& p : puffs) {
         const float part = p.age / p.life, size = p.spark ? p.size : p.size * (0.4f + 1.4f * std::sqrt(part));
         const Vector3 at = view.relative(p.place);

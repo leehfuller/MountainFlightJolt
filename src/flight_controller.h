@@ -84,6 +84,13 @@ struct ChaseCamera {
 
     void snap(const FlightController& flight) { forward = flight.forward(); up = flight.up(); speed = flight.speed / FlightController::MAX_SPEED; lift = 0; }
 
+    // The angles in this file are for screens from 16:10 to 16:9. Wider screens see more at the sides, but with a smaller angle up
+    // and down, or everything at the edges would be stretched. Narrow ones get a larger angle, or the ship would not fit.
+    static float fitted(float fovy, float aspect) {
+        const float change = aspect > 1.78f ? std::pow(1.78f / aspect, 0.4f) : aspect < 1.6f ? std::pow(1.6f / aspect, 0.6f) : 1.0f;
+        return std::min(2 * std::atan(std::tan(fovy * DEG2RAD / 2) * change) * RAD2DEG, 110.0f);
+    }
+
     // heightAt(x, z) is the height of the ground or the sea floor. Keeps the ground from coming between the camera and the ship.
     template <class HeightAt>
     Camera3D update(const FlightController& flight, Vector3 ship, float shipSpeed, float dt, const HeightAt& heightAt) {

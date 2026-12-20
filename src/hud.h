@@ -25,16 +25,19 @@ public:
     void say(std::string text, Color color) { message = std::move(text); messageColor = color; messageTime = 4; }
 
     void draw(const State& s, float dt) {
-        // Laid out for a 900-pixel-high window and scaled up on larger screens.
-        scale = std::max(float(s.view.height) / 900.0f, 1.0f);
-        width = int(float(s.view.width) / scale);
-        height = int(float(s.view.height) / scale);
+        // Laid out for a window of at least 900 x 900 and scaled to the real one.
+        const int w = s.view.windowWidth, h = s.view.windowHeight;
+        scale = float(std::min(w, h)) / 900.0f;
+        perPixel = float(h) / (scale * float(s.view.height));
+        width = int(float(w) / scale);
+        height = int(float(h) / scale);
+        edge = std::max((width - MOST_WIDTH) / 2, 0);
         BeginMode2D({{0, 0}, {0, 0}, 0.0f, scale});
         marks(s);
         aim(s);
         instruments(s);
-        planetMap(s, width - PLANET_WIDTH - 19, 19);
-        nearbyMap(s, width - NEARBY_SIZE - 19, 19 + PLANET_WIDTH / 2 + 12);
+        planetMap(s, width - edge - PLANET_WIDTH - 19, 19);
+        nearbyMap(s, width - edge - NEARBY_SIZE - 19, 19 + PLANET_WIDTH / 2 + 12);
         if (s.help) help();
         if ((messageTime -= dt) > 0) centred(message, height / 4, 26, Fade(messageColor, std::min(messageTime, 1.0f)));
         EndMode2D();
@@ -44,8 +47,9 @@ private:
     static constexpr Color BRIGHT{143, 244, 219, 225}, ENEMY{255, 48, 40, 255}, RESCUE{70, 255, 170, 255}, CITY{255, 226, 160, 255}, PANEL{5, 15, 24, 165};
     static constexpr int PLANET_WIDTH = 320, NEARBY_SIZE = 190;
     static constexpr double NEARBY_REACH = 12000; // Metres from the ship to the edge of the second map.
-    float scale = 1, messageTime = 0;
-    int width = 0, height = 0;
+    static constexpr int MOST_WIDTH = 2150; // On ultra-wide screens the panels stay where the eyes can reach them.
+    float scale = 1, perPixel = 1, messageTime = 0; // `perPixel` turns pixels of the scene into places in this layout.
+    int width = 0, height = 0, edge = 0;            // `edge` is how far the panels are from the sides.
     std::string message;
     Color messageColor = WHITE;
 
@@ -55,28 +59,28 @@ private:
     void aim(const State& s) const {
         Vector2 p;
         if (!s.view.onScreen(Vector3Add(s.view.relative(s.ship), Vector3Scale(s.flight.forward(), 3000)), p)) return;
-        const int x = int(p.x / scale), y = int(p.y / scale);
+        const int x = int(p.x * perPixel), y = int(p.y * perPixel);
         DrawLine(x - 16, y, x - 5, y, BRIGHT);
         DrawLine(x + 5, y, x + 16, y, BRIGHT);
         DrawLine(x, y - 15, x, y - 6, BRIGHT);
         DrawCircleLines(x, y, 23, Fade(BRIGHT, 0.35f));
     }
     void instruments(const State& s) const {
-        DrawRectangle(15, 15, 430, 184, PANEL);
-        DrawText("MOUNTAIN FLIGHT  /  JOLT + RAYLIB", 27, 25, 20, BRIGHT);
+        DrawRectangle(edge + 15, 15, 430, 184, PANEL);
+        DrawText("MOUNTAIN FLIGHT  /  JOLT + RAYLIB", edge + 27, 25, 20, BRIGHT);
         const double altitude = altitudeOf(s.ship);
         const char* lines[] = {altitude < 0 ? "DEPTH     %6.0f m" : altitude < 20000 ? "ALTITUDE  %6.0f m" : "ALTITUDE  %6.1f km", "HEADING   %6.0f deg", "PITCH     %+6.1f deg", "BANK      %+6.1f deg", "SPEED     %6.0f m/s", "RESCUED   %6.0f"};
         const double values[] = {altitude < 0 ? -altitude : altitude < 20000 ? altitude : altitude / 1000, s.flight.heading(), s.flight.pitch * RAD2DEG, s.flight.roll * RAD2DEG, s.flight.speed, double(s.objects.rescued())};
-        for (int i = 0; i < 6; ++i) DrawText(TextFormat(lines[i], values[i]), 27, 55 + i * 22, 18, i == 5 ? RESCUE : RAYWHITE);
-        if (altitude < 0) DrawText(TextFormat("SEA FLOOR %.0f m", s.floor), 262, 55, 18, {120, 200, 255, 255});
-        if (s.boosted) DrawText("BOOST", 360, 143, 18, {254, 212, 102, 255});
+        for (int i = 0; i < 6; ++i) DrawText(TextFormat(lines[i], values[i]), edge + 27, 55 + i * 22, 18, i == 5 ? RESCUE : RAYWHITE);
+        if (altitude < 0) DrawText(TextFormat("SEA FLOOR %.0f m", s.floor), edge + 262, 55, 18, {120, 200, 255, 255});
+        if (s.boosted) DrawText("BOOST", edge + 360, 143, 18, {254, 212, 102, 255});
     }
     void help() const {
         const char* lines[] = {"Mouse: bank, dive and climb", "Left button faster, right slower", "A/D yaw    Q/E strafe    W/S thrust", "V view    R reset    T go to orbit", "F1 help    F11 window    ESC quit"};
         const int top = height - 183;
-        DrawRectangle(15, top, 430, 168, PANEL);
-        DrawText("TAB  re-create the world", 27, top + 12, 18, BRIGHT);
-        for (int i = 0; i < 5; ++i) DrawText(lines[i], 27, top + 37 + i * 25, 18, RAYWHITE);
+        DrawRectangle(edge + 15, top, 430, 168, PANEL);
+        DrawText("TAB  re-create the world", edge + 27, top + 12, 18, BRIGHT);
+        for (int i = 0; i < 5; ++i) DrawText(lines[i], edge + 27, top + 37 + i * 25, 18, RAYWHITE);
     }
 
     // A mark at a place in the world. Places out of sight get an arrow at the edge of the screen.
@@ -85,7 +89,7 @@ private:
         const std::string text = std::string(label) + distance(length(place - s.ship));
         Vector2 p{};
         const bool ahead = s.view.onScreen(at, p);
-        p = Vector2Scale(p, 1 / scale);
+        p = Vector2Scale(p, perPixel);
         const float margin = 46;
         if (ahead && p.x > margin && p.y > margin && p.x < float(width) - margin && p.y < float(height) - margin) {
             const float r = 15;
@@ -97,8 +101,7 @@ private:
             return;
         }
         if (!arrow) return;
-        const Vector3 right = Vector3Normalize(Vector3CrossProduct(s.view.forward, s.view.camera.up)), up = Vector3CrossProduct(right, s.view.forward);
-        const Vector2 d = Vector2Normalize({Vector3DotProduct(at, right), -Vector3DotProduct(at, up)}), middle{float(width) / 2, float(height) / 2};
+        const Vector2 d = Vector2Normalize({Vector3DotProduct(at, s.view.right), -Vector3DotProduct(at, s.view.up)}), middle{float(width) / 2, float(height) / 2};
         const float reach = std::min((middle.x - 60) / std::max(std::fabs(d.x), 0.01f), (middle.y - 60) / std::max(std::fabs(d.y), 0.01f));
         const Vector2 tip = Vector2Add(middle, Vector2Scale(d, std::min(reach, middle.y * 0.8f))), side{-d.y, d.x}, back = Vector2Subtract(tip, Vector2Scale(d, 20));
         DrawTriangle(tip, Vector2Subtract(back, Vector2Scale(side, 9)), Vector2Add(back, Vector2Scale(side, 9)), color);

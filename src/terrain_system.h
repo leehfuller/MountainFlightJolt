@@ -88,7 +88,10 @@ public:
 
 private:
     struct Wish { TileKey key; double urgency; };
-    struct Textures { unsigned height, surface, cover; };
+    struct Textures { unsigned height, surface, cover; }; // What a tile needs on the graphics card. They are used again and again.
+    struct Buffers { unsigned height, cover; };          // For sending heights and plants back.
+    Textures makeTextures() const;
+    Buffers makeBuffers() const;
     unsigned makeCube(int size, int internal, unsigned format, unsigned type, const GpuShader& shader);
     void drawCube(unsigned id, int size, const GpuShader& shader);
     void readBase();     // Copies the rough heights to the processor.
@@ -110,6 +113,7 @@ private:
     unsigned scratch[2]{}, framebuffer = 0;
     std::unordered_map<uint64_t, std::unique_ptr<Tile>> tiles;
     std::vector<Textures> spare;
+    std::vector<Buffers> spareBuffers;
     std::vector<Tile*> onTheWay;
     std::vector<Wish> wanted;
     uint64_t frame = 1;

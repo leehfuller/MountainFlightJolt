@@ -84,25 +84,32 @@ void AtmosphereRenderer::freeTargets() {
     sceneBuffer = 0;
 }
 
-void AtmosphereRenderer::resize(int newWidth, int newHeight) {
-    if (sceneBuffer && newWidth == width && newHeight == height) return;
+// The targets are as large as the window. If the scene is drawn with fewer pixels, it fills only a corner of them, because making new
+// targets takes long enough to be seen.
+void AtmosphereRenderer::resize(const SceneView& view) {
+    if (view.width != width || view.height != height) keepClouds = 0;
+    width = view.width; height = view.height;
+    if (sceneBuffer && view.windowWidth == fullWidth && view.windowHeight == fullHeight) return;
     freeTargets();
-    width = newWidth; height = newHeight;
+    fullWidth = view.windowWidth; fullHeight = view.windowHeight;
+    makeTargets(fullWidth, fullHeight);
+}
+void AtmosphereRenderer::makeTargets(int w, int h) {
     glGenFramebuffers(1, &sceneBuffer);
     glGenRenderbuffers(1, &sceneColor); glGenRenderbuffers(1, &sceneDepth);
     glBindRenderbuffer(GL_RENDERBUFFER, sceneColor);
-    glRenderbufferStorageMultisample(GL_RENDERBUFFER, SAMPLES, GL_RGB10_A2, width, height); // Finer steps than 8 bits, or dark skies show bands.
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, SAMPLES, GL_RGB10_A2, w, h); // Finer steps than 8 bits, or dark skies show bands.
     glBindRenderbuffer(GL_RENDERBUFFER, sceneDepth);
-    glRenderbufferStorageMultisample(GL_RENDERBUFFER, SAMPLES, GL_DEPTH_COMPONENT32F, width, height);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, SAMPLES, GL_DEPTH_COMPONENT32F, w, h);
     glBindRenderbuffer(GL_RENDERBUFFER, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, sceneBuffer);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, sceneColor);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, sceneDepth);
     bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-    plainColor = makeTexture2D(width, height, GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, GL_NEAREST);
-    plainDepth = makeTexture2D(width, height, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, GL_NEAREST);
-    cloudColor = makeTexture2D((width + 1) / 2, (height + 1) / 2, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_NEAREST);
-    cloudDistance = makeTexture2D((width + 1) / 2, (height + 1) / 2, GL_R16F, GL_RED, GL_FLOAT, GL_NEAREST);
+    plainColor = makeTexture2D(w, h, GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV);
+    plainDepth = makeTexture2D(w, h, GL_DEPTH_COMPONENT32F, GL_DEPTH_COMPONENT, GL_FLOAT, GL_NEAREST);
+    cloudColor = makeTexture2D((w + 1) / 2, (h + 1) / 2, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_NEAREST);
+    cloudDistance = makeTexture2D((w + 1) / 2, (h + 1) / 2, GL_R16F, GL_RED, GL_FLOAT, GL_NEAREST);
     const auto makePass = [&](unsigned& pass, unsigned first, unsigned second) {
         const GLenum both[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
         glGenFramebuffers(1, &pass);
@@ -114,8 +121,8 @@ void AtmosphereRenderer::resize(int newWidth, int newHeight) {
     };
     makePass(tracePass, cloudColor, cloudDistance);
     for (int i = 0; i < 2; ++i) {
-        cloudFull[i] = makeTexture2D(width, height, GL_RGBA16F, GL_RGBA, GL_FLOAT);
-        cloudDepth[i] = makeTexture2D(width, height, GL_R16F, GL_RED, GL_FLOAT, GL_NEAREST);
+        cloudFull[i] = makeTexture2D(w, h, GL_RGBA16F, GL_RGBA, GL_FLOAT);
+        cloudDepth[i] = makeTexture2D(w, h, GL_R16F, GL_RED, GL_FLOAT, GL_NEAREST);
         makePass(historyPass[i], cloudFull[i], cloudDepth[i]);
     }
     keepClouds = 0;
@@ -194,17 +201,15 @@ void AtmosphereRenderer::setWeather(const WeatherSystem& weather, const SceneVie
 }
 
 void AtmosphereRenderer::setRays(const GpuShader& shader, const SceneView& view) const {
-    const Vector3 right = Vector3Normalize(Vector3CrossProduct(view.forward, view.camera.up)), up = Vector3CrossProduct(right, view.forward);
-    const float tall = std::tan(view.camera.fovy * DEG2RAD / 2), wide = tall * float(view.width) / float(view.height);
-    shader.set("rayX", Vector3Scale(right, wide));
-    shader.set("rayY", Vector3Scale(up, tall));
+    shader.set("rayX", Vector3Scale(view.right, view.wide));
+    shader.set("rayY", Vector3Scale(view.up, view.tall));
     shader.set("rayZ", view.forward);
     shader.texture("bounceMap", 0, bounce);
 }
 
 void AtmosphereRenderer::begin(const SceneView& view) {
     rlDrawRenderBatchActive();
-    resize(view.width, view.height);
+    resize(view);
     glBindFramebuffer(GL_FRAMEBUFFER, work);
     glViewport(0, 0, VOLUME_WIDTH, VOLUME_HEIGHT);
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST);
@@ -311,14 +316,15 @@ void AtmosphereRenderer::finish(const SceneView& view, float flash, float wet) c
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glViewport(0, 0, width, height);
+    glViewport(0, 0, view.windowWidth, view.windowHeight);
     present.texture("sceneMap", 0, plainColor);
+    present.set("window", Vector2{float(view.windowWidth), float(view.windowHeight)});
     present.set("screen", Vector2{float(view.width), float(view.height)});
     Vector2 at{};
-    const float facing = Vector3DotProduct(view.sun, view.forward), tall = std::tan(view.camera.fovy * DEG2RAD / 2), out = std::clamp(float(altitudeOf(view.eye) - 9000) / 40000, 0.0f, 1.0f);
+    const float facing = Vector3DotProduct(view.sun, view.forward), out = std::clamp(float(altitudeOf(view.eye) - 9000) / 40000, 0.0f, 1.0f);
     const bool ahead = facing > 0.2f && !view.underSea() && view.onScreen(Vector3Scale(view.sun, 1000), at);
     const float margin = ahead ? std::clamp(1 + std::min({at.x, at.y, float(view.width) - at.x, float(view.height) - at.y}) / (0.15f * float(view.height)), 0.0f, 1.0f) : 0.0f; // Fades just outside the screen.
-    const Vector4 sunAt{at.x, float(view.height) - at.y, 0.0095f / tall * float(view.height) / 2, margin * (0.45f + 0.55f * out)};
+    const Vector4 sunAt{at.x, float(view.height) - at.y, 0.0095f / view.tall * float(view.height) / 2, margin * (0.45f + 0.55f * out)};
     present.set("sunAt", &sunAt, 1);
     present.set("flash", flash);
     present.set("wet", wet);

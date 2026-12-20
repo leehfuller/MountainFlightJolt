@@ -1,6 +1,7 @@
 // MountainFlight: C++20 / raylib 6.2 / Jolt Physics 5.6
 // Fly a salvage ship around a whole planet, rescue people, and keep an eye on the Reapers.
 #include "city_renderer.h"
+#include "frame_timer.h"
 #include "hud.h"
 #include "physics_world.h"
 #include "planet_renderer.h"
@@ -10,6 +11,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 #if defined(_WIN32)
 // Ask laptops with two GPUs to run the game on the fast one (NVIDIA Optimus / AMD PowerXpress).
@@ -91,12 +93,31 @@ struct World {
     }
 };
 
-void loadingScreen(const char* text) {
+// Between full screen and a window that fits the screen.
+void toggleFullScreen() {
+    ToggleBorderlessWindowed();
+    const int monitor = GetCurrentMonitor(), w = GetMonitorWidth(monitor), h = GetMonitorHeight(monitor);
+    if (w > 0 && h > 0 && !IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE)) {
+        const int high = h * 3 / 4, wide = std::min(high * 16 / 9, w * 9 / 10);
+        const Vector2 corner = GetMonitorPosition(monitor);
+        SetWindowSize(wide, high);
+        SetWindowPosition(int(corner.x) + (w - wide) / 2, int(corner.y) + (h - high) / 2);
+    }
+    // More frames than the screen can show only make it warm, and motion uneven.
+    const int rate = GetMonitorRefreshRate(monitor);
+    SetTargetFPS(rate >= 50 && rate < 120 ? rate : 120);
+}
+
+constexpr const char* LOADING = "Creating a new world...";
+void drawLoading() {
+    ClearBackground({14, 25, 40, 255});
+    const int size = std::max(std::min(GetScreenHeight(), GetScreenWidth()) / 24, 10);
+    DrawText(LOADING, (GetScreenWidth() - MeasureText(LOADING, size)) / 2, (GetScreenHeight() - size) / 2, size, {143, 244, 219, 255});
+}
+void loadingScreen() {
     for (int i = 0; i < 3; ++i) { // A few times, so that it also shows after the switch to full screen.
         BeginDrawing();
-        ClearBackground({14, 25, 40, 255});
-        const int size = GetScreenHeight() / 24;
-        DrawText(text, (GetScreenWidth() - MeasureText(text, size)) / 2, (GetScreenHeight() - size) / 2, size, {143, 244, 219, 255});
+        drawLoading();
         EndDrawing();
     }
 }
@@ -107,11 +128,23 @@ public:
         newWorld();
     }
     void frame() {
+        if (IsWindowMinimized()) { // Nothing to see, so let the computer rest. The flight goes on afterwards.
+            BeginDrawing();
+            EndDrawing();
+            WaitTime(0.05);
+            settling = 3;
+            return;
+        }
         const float dt = std::min(GetFrameTime(), 0.05f);
+        timer.begin();
         keys();
+        timer.mark("keys");
         fly(dt);
         events(dt);
+        timer.mark("things");
         draw(dt);
+        timer.end();
+        for (float ms; timer.gpuTime(ms);) sharpness.update(ms, GetTime());
     }
 
 private:
@@ -128,9 +161,13 @@ private:
     FlightController flight;
     ChaseCamera chase;
     Hud hud;
+    FrameTimer timer;
+    Sharpness sharpness;
     std::random_device randomSeed;
     const City* visited = nullptr; // The last one that the ship flew into.
     const World* drawnWorld = nullptr; // Whose weather the clouds show.
+    bool covered = false; // By the loading screen.
+    bool warm = false;    // Whether the graphics driver has seen everything.
     bool fromBridge = false, showHelp = true, boosted = false;
     int settling = 3; // Ignore mouse jumps while the window opens or changes size.
     double accumulator = 0;
@@ -157,15 +194,46 @@ private:
         drawnWorld = nullptr;
         world.reset(); // First free the old world: two of them may not fit in graphics memory.
         world = std::make_unique<World>(seed);
+        if (!std::exchange(warm, true)) warmUpEverywhere();
         restart();
+        warmUp(4);
         settling = 3;
         TraceLog(LOG_INFO, "LOADING: World %u ready after %.1f s", seed, GetTime() - began);
+    }
+    // Draws behind the loading screen until frames are quick. New shaders run up to fifty times slower until the graphics driver has
+    // finished improving them in the background. It stores the result, so this only takes long at the very first start.
+    void warmUp(double mostSeconds) {
+        covered = true;
+        const double began = GetTime();
+        for (int quick = 0, i = 0; i < 4 || (quick < 3 && GetTime() - began < mostSeconds); ++i) {
+            const double before = GetTime();
+            draw(0);
+            glFinish();
+            quick = GetTime() - before < 0.06 ? quick + 1 : 0;
+        }
+        covered = false;
+        for (float ms; timer.gpuTime(ms);) {} // These frames say nothing about the speed of the game.
+    }
+    // The sea, the night and space each use other shaders, or use them in another way.
+    void warmUpEverywhere() {
+        const TerrainSystem& terrain = world->terrain;
+        const Vec3d heading = world->start.heading;
+        Vec3d sea = world->start.position;
+        for (int i = 0; i < 3000 && terrain.roughFloorAt(sea) > -60; ++i) sea = normalize(sea + heading * 0.002);
+        std::vector<Vec3d> places{sea * (PLANET_RADIUS - 25), sea * (PLANET_RADIUS + 60), sea * (PLANET_RADIUS + ORBIT_HEIGHT)};
+        for (const City& c : terrain.cities().all()) if (dot(c.up, SUN_DIRECTION) < -0.2 && c.radius > 1500) { places.push_back(c.place(0, 0, c.highest + 80)); break; }
+        for (const Vec3d& place : places) {
+            goTo(place, northAt(place));
+            flight.pitch = -0.4f;
+            chase.snap(flight);
+            warmUp(4);
+        }
     }
     void restart() { goTo(world->start.position, world->start.heading); sunlight = world->terrain.sunlightAt(world->start.position); }
 
     void keys() {
         if (IsKeyPressed(KEY_F1)) showHelp = !showHelp;
-        if (IsKeyPressed(KEY_F11)) { ToggleBorderlessWindowed(); settling = 3; }
+        if (IsKeyPressed(KEY_F11)) { toggleFullScreen(); settling = 3; }
         if (IsKeyPressed(KEY_V)) fromBridge = !fromBridge;
         if (IsKeyPressed(KEY_R)) restart();
         if (IsKeyPressed(KEY_T)) {
@@ -175,7 +243,7 @@ private:
             chase.snap(flight);
         }
         if (IsKeyPressed(KEY_TAB) && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT)) { // Alt+Tab only switches windows.
-            loadingScreen("Creating a new world...");
+            loadingScreen();
             newWorld();
         }
     }
@@ -194,13 +262,16 @@ private:
         const Vector3 wanted = flight.velocity({pair(KEY_E, KEY_Q), pair(KEY_SPACE, KEY_C), pair(KEY_W, KEY_S)}, boosted, underWater);
         shipSpeed = Vector3Length(wanted);
 
+        timer.mark("steering");
         physics.stream(flight.frame.toPlanet(wanted));
         physics.streamCity(world->terrain.cities().near(physics.ship(), 2500 + shipSpeed), flight.frame.toPlanet(wanted));
+        timer.mark("new ground");
         for (accumulator = std::min(accumulator + dt, 0.2); accumulator >= PhysicsWorld::STEP; accumulator -= PhysicsWorld::STEP) {
             world->reapers.step(physics, physics.ship(), float(PhysicsWorld::STEP));
             physics.step(flight.frame.toPlanet(wanted));
             flight.frame.moveTo(physics.ship());
         }
+        timer.mark("physics");
         shake = std::max(shake, 0.55f * water.update(world->terrain, physics.ship(), flight.frame.toPlanet(wanted), flight.frame.toPlanet(flight.forward()), dt));
     }
 
@@ -236,6 +307,7 @@ private:
 
     void draw(float dt) {
         const TerrainSystem& terrain = world->terrain;
+        timer.beginGpu();
         const double between = accumulator / PhysicsWorld::STEP;
         const Vec3d place = world->physics.shipBetween(between);
         const LocalFrame frame = LocalFrame(flight.frame);
@@ -251,6 +323,7 @@ private:
             camera.up = top;
             camera.fovy = 65;
         }
+        camera.fovy = ChaseCamera::fitted(camera.fovy, float(GetRenderWidth()) / float(std::max(GetRenderHeight(), 1)));
         if (shake > 0.004f) {
             const float t = float(std::fmod(GetTime(), 100.0));
             const Vector3 jolt{std::sin(t * 71) + std::sin(t * 43), std::sin(t * 83 + 1) + std::sin(t * 37), std::sin(t * 61 + 2)};
@@ -266,7 +339,8 @@ private:
 
         const Vec3d eye = place + frame.toPlanet(camera.position);
         world->terrain.update(eye, frame.toPlanet(Vector3Scale(nose, shipSpeed)), 6);
-        SceneView view = SceneView::make(eye, frame, camera, GetRenderWidth(), GetRenderHeight(), float(std::fmod(GetTime(), 3600.0)));
+        timer.mark("terrain");
+        SceneView view = SceneView::make(eye, frame, camera, GetRenderWidth(), GetRenderHeight(), sharpness.scale(), float(std::fmod(GetTime(), 3600.0)));
         const Vector3 at = view.relative(place);
         const std::vector<Reaper> reapers = world->reapers.between(between);
         std::vector<Vector4> shadows = world->objects.shadows(world->physics, view, between);
@@ -283,18 +357,24 @@ private:
         world->weather.update(terrain, eye, dt);
         air.setWeather(world->weather, view, drawnWorld != world.get());
         drawnWorld = world.get();
+        timer.mark("weather");
 
         BeginDrawing();
         cities.prepare(terrain, view);
+        timer.mark("cities");
         air.begin(view);
         ship.draw(view, air, at, axes, sunlight, thrust, false);
         for (const Reaper& r : reapers) reaperModel.draw(r, view, air);
         world->objects.draw(world->physics, view, air, planet.rockTexture(), between);
+        timer.mark("drawing things");
         seaLife.draw(terrain, worldSeed, view, air, place, GetTime());
         cities.draw(terrain, view, air, planet.rockTexture());
+        timer.mark("drawing cities");
         planet.draw(terrain, view, air, shadows);
         planet.drawWater(terrain, view, air, water.foam(view));
+        timer.mark("drawing ground");
         air.drawSky(view);
+        timer.mark("drawing sky");
         cities.drawLights(view, air);
         world->objects.drawGlow(world->physics, view, air, between);
         reaperModel.drawGlow(reapers, world->reapers.bolts(), view, air);
@@ -303,7 +383,12 @@ private:
         water.draw(view, air, dt);
         air.finish(view, flash, water.wet());
         hud.draw({view, flight, world->objects, world->weather, reapers, terrain.cities(), terrain.map(), place, shipSpeed, float(altitude - terrain.floorAt(place)), showHelp, boosted}, dt);
+        if (covered) drawLoading();
+        rlDrawRenderBatchActive();
+        timer.endGpu();
+        timer.mark("drawing the rest");
         EndDrawing();
+        timer.mark("showing");
     }
 };
 } // namespace
@@ -311,10 +396,10 @@ private:
 int main() {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
     InitWindow(1440, 900, "MountainFlight | raylib + Jolt Physics");
-    ToggleBorderlessWindowed(); // Full screen by default. F11 switches to a normal window and back.
+    SetWindowMinSize(480, 360);
+    toggleFullScreen();         // Full screen by default. F11 switches to a normal window and back.
     DisableCursor();            // The mouse flies the ship.
-    SetTargetFPS(120);
-    loadingScreen("Creating the world...");
+    loadingScreen();
     int result = 0;
     try {
         Game game;

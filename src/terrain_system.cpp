@@ -74,6 +74,9 @@ TerrainSystem::TerrainSystem(uint32_t worldSeed) : seed(worldSeed) {
     smoothing = GpuShader(FULLSCREEN_VERTEX_SHADER, SMOOTH_SHADER, "smoothing");
     surface = GpuShader(FULLSCREEN_VERTEX_SHADER, SURFACE_SHADER, "the surface");
     cover = GpuShader(FULLSCREEN_VERTEX_SHADER, PLANT_SHADER, "the plants");
+    // All the graphics memory for the ground at once, because asking for it while flying makes the game stutter.
+    while (spare.size() < MOST_TILES + 8) spare.push_back(makeTextures());
+    while (spareBuffers.size() < 24) spareBuffers.push_back(makeBuffers());
     for (unsigned& id : scratch) id = makeTexture2D(HEIGHT_SIZE, HEIGHT_SIZE, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
     glEnable(GL_BLEND);
     if (glGetError() != GL_NO_ERROR) throw std::runtime_error("This graphics card or driver could not make the planet (OpenGL 3.3 is required)");
@@ -82,10 +85,11 @@ TerrainSystem::TerrainSystem(uint32_t worldSeed) : seed(worldSeed) {
 TerrainSystem::~TerrainSystem() {
     for (auto& [id, tile] : tiles) {
         if (tile->arrived) glDeleteSync(tile->arrived);
-        glDeleteBuffers(2, tile->buffers);
+        if (tile->buffers[0]) glDeleteBuffers(2, tile->buffers);
         glDeleteTextures(1, &tile->height); glDeleteTextures(1, &tile->surface); glDeleteTextures(1, &tile->cover);
     }
     for (const Textures& t : spare) { glDeleteTextures(1, &t.height); glDeleteTextures(1, &t.surface); glDeleteTextures(1, &t.cover); }
+    for (const Buffers& b : spareBuffers) { glDeleteBuffers(1, &b.height); glDeleteBuffers(1, &b.cover); }
     for (const unsigned id : {climate, region, feature, wild, settled, base, scratch[0], scratch[1]}) glDeleteTextures(1, &id);
     for (const City& city : towns.all()) glDeleteTextures(1, &city.blockMap);
     glDeleteFramebuffers(1, &framebuffer);
@@ -218,6 +222,28 @@ void TerrainSystem::setPlace(const GpuShader& shader, const TileKey& key, double
     shader.set("faceAxes", toFloat(axes.east), toFloat(axes.out), toFloat(axes.north));
 }
 
+TerrainSystem::Textures TerrainSystem::makeTextures() const {
+    const Textures t{makeTexture2D(HEIGHT_SIZE, HEIGHT_SIZE, GL_R16, GL_RED, GL_UNSIGNED_SHORT), makeTexture2D(SURFACE_SIZE, SURFACE_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE),
+                     makeTexture2D(COVER_SIZE, COVER_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)};
+    for (const unsigned id : {t.surface, t.cover}) {
+        glBindTexture(GL_TEXTURE_2D, id);
+        setMipmaps(2); // More would mix in ground from outside the border.
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return t;
+}
+TerrainSystem::Buffers TerrainSystem::makeBuffers() const {
+    Buffers b{};
+    for (const auto& [id, bytes] : {std::pair{&b.height, HEIGHT_SIZE * HEIGHT_SIZE * 2}, std::pair{&b.cover, COVER_SIZE * COVER_SIZE * 4}}) {
+        glGenBuffers(1, id);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, *id);
+        glBufferData(GL_PIXEL_PACK_BUFFER, bytes, nullptr, GL_STREAM_READ);
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    return b;
+}
+
 void TerrainSystem::make(const TileKey& key) {
     auto owned = std::make_unique<Tile>();
     Tile& tile = *owned;
@@ -226,14 +252,12 @@ void TerrainSystem::make(const TileKey& key) {
     tile.born = GetTime();
     const Tile* parent = key.level > 0 ? find({key.face, key.level - 1, key.x / 2, key.y / 2}) : nullptr;
     if (parent) { tile.low = parent->low; tile.high = parent->high; }
-    if (!spare.empty()) {
-        tile.height = spare.back().height; tile.surface = spare.back().surface; tile.cover = spare.back().cover;
-        spare.pop_back();
-    } else {
-        tile.height = makeTexture2D(HEIGHT_SIZE, HEIGHT_SIZE, GL_R16, GL_RED, GL_UNSIGNED_SHORT);
-        tile.surface = makeTexture2D(SURFACE_SIZE, SURFACE_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
-        tile.cover = makeTexture2D(COVER_SIZE, COVER_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
-    }
+    if (spare.empty()) spare.push_back(makeTextures());
+    if (spareBuffers.empty()) spareBuffers.push_back(makeBuffers());
+    tile.height = spare.back().height; tile.surface = spare.back().surface; tile.cover = spare.back().cover;
+    tile.buffers[0] = spareBuffers.back().height; tile.buffers[1] = spareBuffers.back().cover;
+    spare.pop_back();
+    spareBuffers.pop_back();
     const double texel = key.size() / TILE_QUADS;
     const auto target = [&](unsigned texture, int size) {
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
@@ -254,10 +278,8 @@ void TerrainSystem::make(const TileKey& key) {
     drawFullscreen();
     // The processor needs the heights too. Reading them into a buffer does not make anything wait.
     const bool finest = key.level == FINEST_LEVEL;
-    glGenBuffers(2, tile.buffers);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, tile.buffers[0]);
-    glBufferData(GL_PIXEL_PACK_BUFFER, HEIGHT_SIZE * HEIGHT_SIZE * 2, nullptr, GL_STREAM_READ);
     glReadPixels(0, 0, HEIGHT_SIZE, HEIGHT_SIZE, GL_RED, GL_UNSIGNED_SHORT, nullptr);
 
     target(tile.surface, SURFACE_SIZE);
@@ -287,7 +309,6 @@ void TerrainSystem::make(const TileKey& key) {
     drawFullscreen();
     if (finest) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, tile.buffers[1]);
-        glBufferData(GL_PIXEL_PACK_BUFFER, COVER_SIZE * COVER_SIZE * 4, nullptr, GL_STREAM_READ);
         glReadPixels(0, 0, COVER_SIZE, COVER_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -295,7 +316,6 @@ void TerrainSystem::make(const TileKey& key) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     for (const unsigned id : {tile.surface, tile.cover}) {
         glBindTexture(GL_TEXTURE_2D, id);
-        setMipmaps(2); // More would mix in ground from outside the border.
         glGenerateMipmap(GL_TEXTURE_2D);
     }
     glBindTexture(GL_TEXTURE_2D, 0);
@@ -329,7 +349,7 @@ void TerrainSystem::collect(bool wait) {
             }
         }
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        glDeleteBuffers(2, tile->buffers);
+        spareBuffers.push_back({tile->buffers[0], tile->buffers[1]});
         tile->buffers[0] = tile->buffers[1] = 0;
         tile->heights = std::move(heights);
         return true;

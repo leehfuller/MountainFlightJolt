@@ -6,6 +6,14 @@
 
 Drawing order: `AtmosphereRenderer::begin`, all solid things, `PlanetRenderer::drawWater` (it blends over what is below it and writes depth), `drawSky` (sky, then clouds; under water the deep and the rays of light instead), all see-through things, `finish`, and the HUD.
 
+## Keeping frames even
+
+Work that comes in bursts is spread out. `TerrainSystem::update` makes a few tiles per frame, `WorldObjects::update` and `PhysicsWorld::streamCity` stop after about a millisecond, and shapes of ground are made on another thread. Textures and buffers for tiles are all made when a world is loaded and used again (`spare`, `spareBuffers`). Heavy collision shapes are made once at size 1 (`JoltSetup::shapes`) and scaled.
+
+A graphics driver first runs a simple version of a new shader, up to fifty times slower, and replaces it some seconds later. `Game::warmUp` therefore draws behind the loading screen until frames are quick, and `warmUpEverywhere` does so under water, in space and at night at the first start. If you add a shader, make sure one of these places uses it.
+
+`SceneView::width` and `height` are the size of the scene, which can be smaller than the window (`windowWidth`, `windowHeight`). The targets in `AtmosphereRenderer` keep the size of the window and are only partly filled, so shaders must divide by `textureSize` and not by `screen` when they read them with `texture`.
+
 ## Places and directions
 
 Planet space has its origin in the middle of the planet and uses doubles (`Vec3d`). `LocalFrame` has level axes at one place and is carried along with the ship without turning, so a straight course stays straight, even over a pole. Everything drawn is first made relative to the camera along those axes (`SceneView::relative`), and only then turned into floats.

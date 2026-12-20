@@ -1,5 +1,6 @@
 #include "physics_world.h"
 #include "flight_controller.h"
+#include "parallel.h"
 #include "props.h"
 
 #include <Jolt/Jolt.h>
@@ -152,15 +153,39 @@ bool reportFailedCheck(const char* expression, const char* message, const char* 
 
 // Jolt needs this once for the whole program.
 struct JoltSetup {
+    // Shapes that take long to make, at size 1. Everything in the world uses these, scaled to its own size.
+    std::map<std::pair<Thing, int>, JPH::ShapeRefC> shapes;
     JoltSetup() {
         JPH::RegisterDefaultAllocator();
         JPH_IF_ENABLE_ASSERTS(JPH::AssertFailed = reportFailedCheck;)
         JPH::Factory::sInstance = new JPH::Factory();
         JPH::RegisterTypes();
+        for (int i = 0; i < Props::ROCKS; ++i) shapes[{Thing::Boulder, i}] = {};
+        for (int i = 0; i < Props::SPIRES; ++i) shapes[{Thing::Spire, i}] = {};
+        for (const Thing thing : {Thing::Wreck, Thing::Ruin, Thing::Arch}) for (int i = 0; i < Props::RELICS; ++i) shapes[{thing, i}] = {};
+        std::vector<std::pair<const std::pair<Thing, int>, JPH::ShapeRefC>*> all;
+        for (auto& entry : shapes) all.push_back(&entry);
+        parallelFor(int(all.size()), [&](int i) { all[size_t(i)]->second = make(all[size_t(i)]->first.first, all[size_t(i)]->first.second); });
     }
-    ~JoltSetup() { JPH::UnregisterTypes(); delete JPH::Factory::sInstance; JPH::Factory::sInstance = nullptr; }
+    static JPH::ShapeRefC make(Thing thing, int variant) {
+        JPH::Ref<JPH::ShapeSettings> settings;
+        if (thing == Thing::Boulder || thing == Thing::Spire) {
+            JPH::Array<JPH::Vec3> points;
+            for (const Vector3 p : thing == Thing::Spire ? Props::spirePoints(variant) : Props::rockPoints(variant)) points.push_back(jolt(p));
+            settings = new JPH::ConvexHullShapeSettings(points, 0.03f);
+        } else { // Hollow, so every wall counts.
+            const std::vector<Vector3> corners = (thing == Thing::Wreck ? Props::wreck(variant) : thing == Thing::Ruin ? Props::ruin(variant) : Props::arch(variant)).corners();
+            JPH::TriangleList triangles;
+            for (size_t i = 0; i + 2 < corners.size(); i += 3) triangles.push_back(JPH::Triangle(jolt(corners[i]), jolt(corners[i + 1]), jolt(corners[i + 2])));
+            settings = new JPH::MeshShapeSettings(std::move(triangles));
+        }
+        const JPH::ShapeSettings::ShapeResult result = settings->Create();
+        if (result.HasError()) { TraceLog(LOG_WARNING, "PHYSICS: No shape for thing %d: %s", int(thing), result.GetError().c_str()); return {}; }
+        return result.Get();
+    }
+    ~JoltSetup() { shapes.clear(); JPH::UnregisterTypes(); delete JPH::Factory::sInstance; JPH::Factory::sInstance = nullptr; }
 };
-void setUpJolt() { static const JoltSetup once; }
+const JoltSetup& setUpJolt() { static const JoltSetup once; return once; }
 } // namespace
 
 struct PhysicsWorld::Inside final : JPH::ContactListener {
@@ -177,7 +202,6 @@ struct PhysicsWorld::Inside final : JPH::ContactListener {
     JPH::BodyID ship;
     Vec3d shipBefore;
     std::unordered_map<int, Item> items;
-    std::map<std::pair<Thing, int>, JPH::Ref<JPH::ShapeSettings>> relics;
     int nextItem = 1;
 
     const City* city = nullptr; // The one whose buildings are solid,
@@ -349,7 +373,8 @@ void PhysicsWorld::streamCity(const City* city, Vec3d velocity) {
         if (here && away > range + 900) { forget(in->built[i]); in->built.erase(i); }
     }
     std::sort(wanted.begin(), wanted.end());
-    for (size_t k = 0; k < std::min(wanted.size(), size_t(3)); ++k) {
+    const double began = GetTime();
+    for (size_t k = 0; k < wanted.size() && (k == 0 || GetTime() - began < 0.0012); ++k) { // At least one, and more only if there is time.
         const int i = wanted[k].second;
         const Vec3d there = districtMiddle(*city, i);
         const JPH::ShapeRefC shape = makeDistrict(*city, in->districts[size_t(i)], there);
@@ -412,20 +437,10 @@ int PhysicsWorld::add(Thing thing, const Pose& pose, float size, int variant) {
     else if (thing == Thing::Pod) shape = new JPH::CapsuleShapeSettings(size * Props::POD_LENGTH, size);
     else if (thing == Thing::Mast) shape = new JPH::BoxShapeSettings(JPH::Vec3(size * Props::MAST_WIDTH, size, size * Props::MAST_WIDTH));
     else if (thing == Thing::Enemy) shape = new JPH::SphereShapeSettings(size);
-    else if (thing == Thing::Wreck || thing == Thing::Ruin || thing == Thing::Arch) { // Hollow, so every wall counts.
-        JPH::Ref<JPH::ShapeSettings>& made = in->relics[{thing, variant}]; // Made once, and then used in every size.
-        if (!made) {
-            const std::vector<Vector3> corners = (thing == Thing::Wreck ? Props::wreck(variant) : thing == Thing::Ruin ? Props::ruin(variant) : Props::arch(variant)).corners();
-            JPH::TriangleList triangles;
-            for (size_t i = 0; i + 2 < corners.size(); i += 3) triangles.push_back(JPH::Triangle(jolt(corners[i]), jolt(corners[i + 1]), jolt(corners[i + 2])));
-            made = new JPH::MeshShapeSettings(std::move(triangles));
-        }
-        shape = new JPH::ScaledShapeSettings(made, JPH::Vec3::sReplicate(size));
-    }
     else {
-        JPH::Array<JPH::Vec3> points;
-        for (const Vector3 p : thing == Thing::Spire ? Props::spirePoints(variant) : Props::rockPoints(variant)) points.push_back(jolt(Vector3Scale(p, size)));
-        shape = new JPH::ConvexHullShapeSettings(points, 0.03f * size);
+        const auto ready = setUpJolt().shapes.find({thing, variant});
+        if (ready == setUpJolt().shapes.end() || !ready->second) return 0;
+        shape = new JPH::ScaledShapeSettings(ready->second, JPH::Vec3::sReplicate(size));
     }
     const JPH::ShapeSettings::ShapeResult result = shape->Create();
     if (result.HasError()) { TraceLog(LOG_WARNING, "PHYSICS: No shape for thing %d: %s", int(thing), result.GetError().c_str()); return 0; }

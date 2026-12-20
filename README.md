@@ -68,6 +68,9 @@ The top map shows the whole planet with north at the top, and the dark half is w
 - **Weather** (`WeatherSystem`): 48 storms at a time grow, drift east with the wind and fade again in random places, and there is always one some 17 km from the start. Clouds are raymarched through a map of the whole sky that says how cloudy, tall and stormy each place is. They reach from 2.6 km, just above the highest mountains, up to 11 km, where storms spread out into an anvil, with thin ice clouds at 12.5 km. Each frame traces a quarter of the pixels, and the rest comes from the frames before, moved along with the clouds. Below a storm it gets dark, with rain (snow in the cold), lightning, and a rainbow opposite the sun. Pale discs on the maps are storms.
 - **Cities** (`Cities`, `CityRenderer`): up to 96 per world, from villages to cities 7 km across, in four styles. The ground is levelled for them and gets streets, squares and parks. Buildings are made of five simple shapes that the graphics card repeats, with windows painted by a shader that light up at night. The sun casts exact shadows in the nearest city. Near the ship, all buildings are solid. Traffic is only a picture.
 - **Space** (`src/sky_shaders.h`): from orbit there are cyclones, northern and southern lights, a thin glow of air at night, city lights, a moon and the Milky Way.
+- **Screens** (`SceneView`, `Hud`, `ChaseCamera::fitted`): any size and shape works, from 4:3 to 32:9 and upright. Wider screens see more at the sides. On ultra-wide ones the panels stay near the middle.
+- **Sharpness** (`Sharpness` in `src/frame_timer.h`): if the graphics card needs more than 17.5 ms for a frame, the scene is drawn with fewer pixels, down to half the width and height, and stretched. It gets sharper again when there is time. The instruments are always sharp.
+- **Stutters** (`FrameTimer`): every frame that takes longer than 45 ms is written to the log as `FRAME:`, with the parts that took long. The very first start takes some seconds longer, because the graphics driver prepares the shaders behind the loading screen.
 - **Tuning**: for slower graphics cards, lower the 160 steps in `drawClouds` in `src/sky_shaders.h`, `LEVEL_REACH` in `src/terrain_system.h` and the ranges at the top of `src/planet_renderer.cpp`. `PEAK_HEIGHT` in `src/world_shaders.h` sets the mountain height.
 - **Limits**: trees, grass, corals, sea animals and cars have no collision. From above, the sea is see-through only within 4.8 km. Only the ship and the buildings of the nearest city cast exact shadows; other things have a round one.
 
@@ -89,6 +92,7 @@ The top map shows the whole planet with north at the top, and the dark half is w
 - `src/world_objects.*`, `src/props.h`: loose things, obstacles, dust and rescues.
 - `src/reaper.*`, `src/reaper_builder.h`: the Reapers.
 - `src/ship.*`, `src/ship_builder.h`, `src/ship_shaders.h`: the ship.
+- `src/frame_timer.h`: finds slow frames and chooses the sharpness.
 - `src/scene_view.h`, `src/gpu.h`, `src/parallel.h`: helpers.
 - `assets/`: pictures, copied next to the program by the build.
 - `CMakeLists.txt`: version-pinned source dependency management.

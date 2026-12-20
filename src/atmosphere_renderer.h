@@ -26,7 +26,8 @@ public:
     void apply(const GpuShader& shader, const SceneView& view) const;
 
 private:
-    void resize(int width, int height);
+    void resize(const SceneView& view);
+    void makeTargets(int w, int h);
     void freeTargets();
     void setRays(const GpuShader& shader, const SceneView& view) const;
 
@@ -44,9 +45,10 @@ private:
     int cloudFrame = 0;
     float keepClouds = 0;                                     // 0 after a jump, when the last frame is of no use.
     SceneView lastView;
-    int width = 0, height = 0;
-    int nextPart = 0;             // Which part of the weather map is made next.
-    float mapTime = 0;                                         // One face of the weather map is renewed per frame.
+    int width = 0, height = 0;         // Of the picture,
+    int fullWidth = 0, fullHeight = 0; // and of the targets that it is drawn into.
+    int nextPart = 0;                                         // Which part of the weather map is made next. One per frame.
+    float mapTime = 0;                                        // The moment that the map shows.
     Vector2 cloudTurn{1, 0};
     float cloudTime = 0, lightning = 0;
     Vector4 flashes[6]{};
