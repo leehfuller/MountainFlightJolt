@@ -6,6 +6,12 @@
 
 Drawing order: `AtmosphereRenderer::begin`, all solid things, `PlanetRenderer::drawWater` (it blends over what is below it and writes depth), `drawSky` (sky, then clouds; under water the deep and the rays of light instead), all see-through things, `finish`, and the HUD.
 
+## Loading animation
+
+On Windows, LoadingDisplay presents the ship, starfield and progress bar in a Direct3D 11 layer over the game window. Its thread owns the graphics resources so OpenGL shader compilation can continue independently. Arrival passes the ship geometry, hull texture and camera path to the loading renderer. DirectComposition fades the layer after the first live orbital frame is presented. The OpenGL path handles other platforms and initialization failures by blending the live scene over the moving foreground. Both use the same chase camera at the approach speed. Camera lag resumes when the pilot takes control.
+
+Progress is a weighted estimate based on completed work. The warm-up camera visits temporary positions without waiting for collision meshes or close-up lunar terrain. Game::goTo prepares the playable start before control passes to the pilot.
+
 ## Keeping frames even
 
 Work that comes in bursts is spread out. `TerrainSystem::update` makes a few tiles per frame, `WorldObjects::update` and `PhysicsWorld::streamCity` stop after about a millisecond, and shapes of ground are made on another thread. Textures and buffers for tiles are all made when a world is loaded and used again (`spare`, `spareBuffers`). Heavy collision shapes are made once at size 1 (`JoltSetup::shapes`) and scaled.

@@ -57,6 +57,7 @@ AtmosphereRenderer::AtmosphereRenderer()
         glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, noise, 0, i);
         noiseShader.set("slice", float(i));
         drawFullscreen();
+        if ((i + 1) % 8 == 0) glFinish();
     }
     const bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -310,12 +311,14 @@ void AtmosphereRenderer::drawSky(const SceneView& view) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 }
-void AtmosphereRenderer::finish(const SceneView& view, float flash, float wet) const {
+void AtmosphereRenderer::finish(const SceneView& view, float flash, float wet, bool offscreen, float opacity) const {
     resolve();
     glDepthMask(GL_TRUE);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    // During warm-up the loading context owns the window. Reuse the multisample
+    // target after resolving to exercise the presentation shader offscreen.
+    glBindFramebuffer(GL_FRAMEBUFFER, offscreen ? sceneBuffer : 0);
     glViewport(0, 0, view.windowWidth, view.windowHeight);
     present.texture("sceneMap", 0, plainColor);
     present.set("window", Vector2{float(view.windowWidth), float(view.windowHeight)});
@@ -344,7 +347,14 @@ void AtmosphereRenderer::finish(const SceneView& view, float flash, float wet) c
     present.set("flash", flash);
     present.set("wet", wet);
     present.set("time", std::fmod(view.time, 600.0f));
+    if (opacity < 1) {
+        glEnable(GL_BLEND);
+        glBlendColor(0, 0, 0, opacity);
+        glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+    }
     drawFullscreen();
+    if (opacity < 1) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    if (offscreen) glBindFramebuffer(GL_FRAMEBUFFER, 0);
     restoreRaylibState(SLOT_COUNT);
     glEnable(GL_BLEND);
     glEnable(GL_CULL_FACE);

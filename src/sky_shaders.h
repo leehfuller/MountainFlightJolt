@@ -547,26 +547,43 @@ vec4 drawVeil(vec2 pixel, vec3 dir) {
 // Northern and southern lights: curtains in a ring around each magnetic pole, on the night side.
 const float AURORA_LOW = 15500.0, AURORA_HIGH = 29000.0;
 const vec3 MAGNETIC = normalize(vec3(-0.16, 0.97, -0.18));
-vec4 drawAurora(vec3 dir) {
+vec4 drawAurora(vec2 pixel, vec3 dir) {
     float a, b, c, d, start = 0.0, end; shell(dir, PLANET + AURORA_HIGH, a, b); shell(dir, PLANET + AURORA_LOW, c, d);
     if (b < 0.0) return vec4(0.0);
-    float ground = groundAhead(dir, PLANET + 3000.0);
+    float ground = groundAhead(dir, PLANET);
     start = max(a, 0.0); end = b;
-    if (camRadius < PLANET + AURORA_LOW) { if (ground > 0.0) return vec4(0.0); start = d; } else if (d > c && c > 0.0) end = c;
-    end = min(end, min(limit, start + 190000.0)); if (end <= start) return vec4(0.0);
-    vec3 along = toPlanet * dir, light = vec3(0.0), sun = toPlanet * sunDir; const int STEPS = 34; float len = (end - start) / float(STEPS);
+    // Grazing rays can cross both curtains. Skip the empty gap between them.
+    if (camRadius <= PLANET + AURORA_LOW) start = d;
+    end = min(end, ground > 0.0 ? min(limit, ground) : limit);
+    if (end <= start) return vec4(0.0);
+    float gap = c > start && c < end ? min(d, end) - c : 0.0;
+    vec3 along = toPlanet * dir, light = vec3(0.0), sun = toPlanet * sunDir; const int STEPS = 34; float len = (end - start - gap) / float(STEPS);
+    float weight = 0.0, moment = 0.0;
     for (int i = 0; i < STEPS; ++i) {
-        float t = start + (float(i) + shift) * len; vec3 q = camPlanet + along * t; float r = length(q), h = (r - PLANET - AURORA_LOW) / (AURORA_HIGH - AURORA_LOW); vec3 up = q / r;
-        float pole = abs(dot(up, MAGNETIC)), ring = exp(-pow((pole - 0.885) / 0.040, 2.0)), night = smoothstep(0.08, -0.22, dot(up, sun));
-        if (ring * night < 0.02 || h < 0.0 || h > 1.0) continue;
+        float t = start + (float(i) + shift) * len;
+        if (t >= c) t += gap;
+        vec3 q = camPlanet + along * t; float r = length(q), h = (r - PLANET - AURORA_LOW) / (AURORA_HIGH - AURORA_LOW); vec3 up = q / r;
+        float offset = (abs(dot(up, MAGNETIC)) - 0.885) / 0.040;
+        float strength = exp(-offset * offset) * (1.0 - smoothstep(-0.22, 0.08, dot(up, sun)));
+        if (strength < 0.001 || h < 0.0 || h > 1.0) continue;
         vec3 s = up * 5.2; // The same at every height, so that the curtains hang straight down.
         vec3 bend = vec3(textureLod(cloudNoise, s * 0.35 + cloudTime * 0.0007, 0.0).r, textureLod(cloudNoise, s * 0.35 + 0.5 - cloudTime * 0.0005, 0.0).r, textureLod(cloudNoise, s * 0.35 + 0.25, 0.0).r) - 0.5;
         float fold = textureLod(cloudNoise, s * 0.42 + bend * 0.55 + cloudTime * 0.0004, 0.0).r, sheet = pow(max(1.0 - abs(fold - 0.5) * 9.0, 0.0), 2.0);
         float rays = 0.45 + 0.9 * textureLod(cloudNoise, s * 6.5 + bend * 2.0 + cloudTime * 0.004, 0.0).g;
         vec3 tint = mix(mix(vec3(0.10, 1.0, 0.38), vec3(0.10, 0.75, 0.60), smoothstep(0.15, 0.45, h)), vec3(0.70, 0.12, 0.55), smoothstep(0.40, 0.85, h));
-        light += tint * sheet * rays * ring * night * smoothstep(0.0, 0.05, h) * exp(-h * 2.6) * len;
+        float base = bend.x * 0.16;
+        float envelope = smoothstep(0.0, 0.20 + base, h) * (1.0 - smoothstep(0.65, 1.0, h));
+        float emission = sheet * rays * strength * envelope * exp(-h * 2.6) * len;
+        light += tint * emission;
+        weight += emission;
+        moment += emission * t;
     }
-    vec3 c3 = tone(light * 0.00034); return vec4(c3, max(c3.g, c3.r) * 0.35);
+    if (weight <= 0.0) return vec4(0.0);
+    float distanceToLight = moment / weight;
+    vec3 c3 = tone(light * 0.00034 * throughAir(airAt(pixel, dir, distanceToLight).a));
+    float brightness = max(c3.g, c3.r);
+    see(distanceToLight, brightness);
+    return vec4(c3, brightness * 0.35);
 }
 void main() {
     vec2 pixel = floor(gl_FragCoord.xy) * 2.0 + traced + 0.5;
@@ -580,8 +597,8 @@ void main() {
     vec4 clouds = drawClouds(pixel, dir), rain = drawRain(pixel, dir), veil = drawVeil(pixel, dir);
     result = mix(over(rain, clouds), over(clouds, rain), smoothstep(1.15, 0.85, cloudsAt / max(rainFrom, 1.0))); // The nearer one in front.
     result = camRadius < PLANET + VEIL ? over(result, veil) : over(veil, result);
-    vec4 aurora = drawAurora(dir); // Above everything else.
-    if (aurora.g > 0.004) { see(60000.0 * aurora.g, 1.0); seenTotal += aurora.g - 1.0; result = camRadius < PLANET + AURORA_LOW ? over(result, aurora) : over(aurora, result); }
+    vec4 aurora = drawAurora(pixel, dir);
+    result = camRadius < PLANET + AURORA_LOW ? over(result, aurora) : over(aurora, result);
     distanceOut = vec4(seenTotal > 0.003 ? seen / seenTotal * 0.001 : 30.0);
 }
 )";

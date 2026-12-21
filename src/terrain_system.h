@@ -6,6 +6,7 @@
 #include "gpu.h"
 
 #include <array>
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -55,14 +56,24 @@ struct Tile {
 class TerrainSystem {
 public:
     // Every seed gives a different planet. Needs an open window. Throws std::runtime_error on failure.
-    explicit TerrainSystem(uint32_t seed);
+    using Progress = std::function<void(float)>;
+    struct Textures { unsigned height, surface, cover; };
+    // Only storage survives a world change. Each new tile overwrites all three maps.
+    struct TilePool {
+        std::vector<Textures> free;
+        TilePool() = default;
+        TilePool(const TilePool&) = delete;
+        TilePool& operator=(const TilePool&) = delete;
+        ~TilePool();
+    };
+    explicit TerrainSystem(uint32_t seed, TilePool& pool, const Progress& progress = {});
     ~TerrainSystem();
     TerrainSystem(const TerrainSystem&) = delete;
     TerrainSystem& operator=(const TerrainSystem&) = delete;
 
     // Call once per frame. Makes the most urgent missing tiles around the viewer and drops the ones not used for longest.
     void update(Vec3d viewer, Vec3d velocity, int mostNewTiles);
-    void prepare(Vec3d viewer); // Makes everything needed at a place at once, for a start or a jump.
+    void prepare(Vec3d viewer, const Progress& progress = {}); // Makes everything needed at a place at once, for a start or a jump.
 
     double floorAt(Vec3d place) const;       // Height of the ground under a place. Below 0 it is the sea floor.
     double heightAt(Vec3d place) const { return std::max(floorAt(place), 0.0); } // The same, but 0 on the sea.
@@ -88,7 +99,7 @@ public:
 
 private:
     struct Wish { TileKey key; double urgency; };
-    struct Textures { unsigned height, surface, cover; }; // What a tile needs on the graphics card. They are used again and again.
+
     struct Buffers { unsigned height, cover; };          // For sending heights and plants back.
     Textures makeTextures() const;
     Buffers makeBuffers() const;
@@ -112,7 +123,7 @@ private:
     GpuShader land, erosion, smoothing, surface, cover;
     unsigned scratch[2]{}, framebuffer = 0;
     std::unordered_map<uint64_t, std::unique_ptr<Tile>> tiles;
-    std::vector<Textures> spare;
+    std::vector<Textures>& spare;
     std::vector<Buffers> spareBuffers;
     std::vector<Tile*> onTheWay;
     std::vector<Wish> wanted;

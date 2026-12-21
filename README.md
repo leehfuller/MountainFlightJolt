@@ -32,6 +32,8 @@ cmake --build build --parallel
 
 ## Controls
 
+Each new world opens with a flight through a rotating starfield. The teal bar at the bottom right tracks renderer setup, terrain generation and shader warm-up. Once the world is ready, the ship turns toward the planet from 65 km up. Take control when the HUD appears.
+
 | Control | Action |
 |---|---|
 | Mouse left / right | Bank like a plane, which also turns it |
@@ -48,7 +50,7 @@ cmake --build build --parallel
 | Tab | Re-create the world: a new, random one to explore (every start of the game gives one too) |
 | T | Go to orbit, 80 km up, where the station and the satellites are |
 | M | Go to the moon. Each further press goes to the next colony there. T or R brings you back |
-| R | Return to the start of this world |
+| R | Return to the low-altitude starting point |
 | F1 | Toggle help |
 | F11 | Switch between borderless full screen (default) and a window |
 | Esc | Quit |

@@ -21,7 +21,7 @@ public:
     // things: shaders give colours that are already multiplied by their alpha.
     void drawSky(const SceneView& view);
     // Puts the picture on the screen. `flash` (0 to 1) reddens the edges, and `wet` (0 to 1) leaves water on the window.
-    void finish(const SceneView& view, float flash, float wet) const;
+    void finish(const SceneView& view, float flash, float wet, bool offscreen = false, float opacity = 1) const;
     // Gives a shader built on SCENE_GLSL everything it needs about the frame and the air.
     void apply(const GpuShader& shader, const SceneView& view) const;
 

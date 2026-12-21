@@ -83,6 +83,7 @@ uniform vec3 offset;
 uniform sampler2D shadowMap;
 uniform mat4 shadow;
 uniform float sunlight;
+uniform bool inTransit;
 uniform float thrust;
 uniform float broken, heat; // 1 for a piece of a wreck, and how much it still glows.
 out vec4 finalColor;
@@ -96,7 +97,8 @@ float selfShadow(vec3 n) {
     return lit / 9.0;
 }
 void main() {
-    lightAt(radiusAt(offset), dot(upAt(offset), sunDir)); underClouds(offset);
+    if (inTransit) { sunTint = vec3(2.2, 2.1, 2.0); skyTint = vec3(0.17, 0.25, 0.42); }
+    else { lightAt(radiusAt(offset), dot(upAt(offset), sunDir)); underClouds(offset); }
     int material = int(look.a * 12.0 + 0.5);
     vec3 view = -normalize(turnedPos + offset), n = normalize(normal);
     if (dot(n, view) < 0.0) n = -n;
@@ -104,7 +106,8 @@ void main() {
     if (material == 12) { // Exhaust: brightest at the nozzle and in the middle of the flame.
         float core = 0.22 + 0.78 * pow(abs(dot(n, view)), 1.5), away = 1.0 - uv.x;
         float flicker = 0.85 + 0.15 * sin(time * 47.0 + uv.x * 19.0) * sin(time * 31.0 - uv.x * 7.0);
-        finalColor = finishGlow(mix(teal, vec3(0.8, 1.5, 1.5), core * away) * core * away * away * flicker * (0.25 + 0.85 * thrust), turnedPos + offset);
+        vec3 flame = mix(teal, vec3(0.8, 1.5, 1.5), core * away) * core * away * away * flicker * (0.25 + 0.85 * thrust);
+        finalColor = inTransit ? vec4(tone(flame), 0.0) : finishGlow(flame, turnedPos + offset);
         return;
     }
 
@@ -136,7 +139,7 @@ void main() {
         color = mix(color, vec3(0.012, 0.011, 0.010), smoothstep(0.25, 0.60, soot) * 0.88); metal *= 0.5;
         glow = vec3(3.6, 0.62, 0.07) * ember * heat * heat;
     }
-    float lit = sunlight * selfShadow(n), open = look.r * look.r;
+    float lit = sunlight * (inTransit ? 1.0 : selfShadow(n)), open = look.r * look.r;
     vec3 middle = normalize(view + sunDir), bounced = reflect(-view, n);
     float facing = max(dot(n, sunDir), 0.0);
     vec3 light = lightOn(n, sunDir, facing * lit, open) + skyTint * 0.5 * open; // Extra sky light keeps the shaded stern readable.
@@ -146,7 +149,7 @@ void main() {
     result += around * open * (metal * 0.45 * (material == 6 ? vec3(0.6) : color * 1.8) + fresnel * (material == 6 ? 0.8 : 0.22));
     result += sunTint * pow(max(dot(n, middle), 0.0), gloss) * gloss / 60.0 * lit * facing * (0.08 + 0.5 * metal);
     if (material == 8 && broken < 0.5) glow += vec3(9.0, 8.0, 6.0) * min(lampPower, 1.0); // The searchlights.
-    finalColor = finish(result + glow, turnedPos + offset);
+    finalColor = inTransit ? vec4(tone(result + glow), 1.0) : finish(result + glow, turnedPos + offset);
 }
 )";
 

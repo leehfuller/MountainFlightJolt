@@ -103,8 +103,9 @@ void ShipModel::castShadow(SceneView& view, Vector3 position, const ShipAxes& ax
     view.shipShadowMap = shadowMap;
 }
 
-void ShipModel::draw(const SceneView& view, const AtmosphereRenderer& air, Vector3 position, const ShipAxes& axes, float sunlight, float thrust, const Gear& gear, bool flamesOnly) const {
+void ShipModel::draw(const SceneView& view, const AtmosphereRenderer& air, Vector3 position, const ShipAxes& axes, float sunlight, float thrust, const Gear& gear, bool flamesOnly, bool inTransit) const {
     air.apply(shader, view);
+    shader.set("inTransit", int(inTransit));
     shader.set("axes", columns(axes));
     shader.set("shadow", shadow);
     shader.set("offset", position);
@@ -139,6 +140,7 @@ void ShipModel::beginPieces(const SceneView& view, const AtmosphereRenderer& air
     shader.set("thrust", 0.0f);
     shader.texture("plates", 0, plates.id);
     shader.texture("shadowMap", 1, shadowMap);
+    shader.set("inTransit", 0);
     shader.set("broken", 1.0f);
     glDisable(GL_CULL_FACE);
 }

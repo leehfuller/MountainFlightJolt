@@ -51,7 +51,7 @@ if(MSVC)
 endif()
 
 add_executable(MountainFlight
-  src/main.cpp src/hud.h src/flight_controller.h src/geometry.h src/gpu.h src/scene_view.h
+  src/main.cpp src/arrival.h src/arrival_shader.h src/loading_display.cpp src/loading_display.h src/hud.h src/flight_controller.h src/geometry.h src/gpu.h src/scene_view.h
   src/terrain_system.cpp src/terrain_system.h src/terrain_shaders.h src/world_shaders.h
   src/planet_renderer.cpp src/planet_renderer.h src/plants.h
   src/cities.cpp src/cities.h
@@ -72,6 +72,9 @@ add_executable(MountainFlight
   src/moon.cpp src/moon.h src/moon_renderer.cpp src/moon_renderer.h src/moon_shaders.h src/colony.cpp src/colony.h src/lunar_builder.h
   src/machine_builder.h src/machine_shaders.h src/placing.h)
 target_link_libraries(MountainFlight PRIVATE raylib Jolt)
+if(WIN32)
+  target_link_libraries(MountainFlight PRIVATE d3d11 d3dcompiler dcomp)
+endif()
 target_include_directories(MountainFlight PRIVATE ${joltphysics_SOURCE_DIR} ${raylib_SOURCE_DIR}/src)
 # The ship and the Reapers load their pictures from an assets folder next to the program.
 add_custom_command(TARGET MountainFlight POST_BUILD

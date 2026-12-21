@@ -25,15 +25,15 @@ float comb(vec2 p) {
 }
 void main() {
     vec3 n = normalize(normal), view = -normalize(worldPos), d = normalize(on);
-    float rim = pow(1.0 - abs(dot(n, view)), 2.5), cells = smoothstep(0.07, 0.01, comb(vec2(atan(d.x, d.z) * 5.5, d.y * 6.0)));
+    float rim = pow(1.0 - abs(dot(n, view)), 2.5), cells = 1.0 - smoothstep(0.01, 0.07, comb(vec2(atan(d.x, d.z) * 5.5, d.y * 6.0)));
     vec3 tint = mix(vec3(2.4, 0.25, 0.10), vec3(0.10, 0.95, 1.50), smoothstep(0.05, 0.55, power));
-    float light = shown * (0.10 * rim + 0.10 * cells * (0.3 + rim));
+    float light = shown * (0.032 * rim + 0.019 * cells * (0.1 + rim));
     for (int i = 0; i < 4; ++i) { // Rings run out from every hit.
         float age = hits[i].w; if (age > 1.6) continue;
         float far = acos(clamp(dot(d, normalize(hits[i].xyz + 1e-4)), -1.0, 1.0)), fade = exp(-age * 3.0);
-        light += fade * (exp(-pow((far - age * 2.4) * 5.0, 2.0)) * (0.35 + 1.1 * cells) + exp(-far * far * 7.0) * (0.5 + 1.2 * cells) * exp(-age * 2.0));
+        light += 0.65 * fade * (exp(-pow((far - age * 2.4) * 5.0, 2.0)) * (0.35 + 1.1 * cells) + exp(-far * far * 7.0) * (0.5 + 1.2 * cells) * exp(-age * 2.0));
     }
-    light += collapse * (cells * 0.7 + rim * 0.5) * step(0.35, textureLod(cloudNoise, vec3(d.xy * 0.6, time * 2.0), 0.0).g);
+    light += 0.65 * collapse * (cells * 0.7 + rim * 0.5) * step(0.35, textureLod(cloudNoise, vec3(d.xy * 0.6, time * 2.0), 0.0).g);
     if (light < 0.004) discard;
     finalColor = finishGlow(tint * light, worldPos);
 }
@@ -44,7 +44,7 @@ ShieldModel::ShieldModel() : shader(SHIELD_VERTEX_SHADER, SHIELD_FRAGMENT_SHADER
 ShieldModel::~ShieldModel() { UnloadMesh(bubble); }
 
 void ShieldModel::draw(const Shield& s, const SceneView& view, const AtmosphereRenderer& air, Vector3 ship, const ShipAxes& axes) const {
-    const float shown = s.protect > 0 ? std::min(s.protect, 1.0f) * 1.6f : 0.0f;
+    const float shown = s.protect > 0 ? std::min(s.protect, 1.0f) : 0.0f;
     if (shown <= 0 && s.collapse < 0.01f && s.hits[0].w > 1.6f) return;
     air.apply(shader, view);
     shader.set("axes", Vector3Scale(axes.right, -1), axes.up, axes.forward);

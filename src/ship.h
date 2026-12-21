@@ -22,6 +22,7 @@ struct Gear {
 };
 
 class ShipModel {
+    friend class Arrival;
 public:
     ShipModel(); // Needs an open window and assets/hull.png next to the program. Throws std::runtime_error on failure.
     ~ShipModel();
@@ -33,7 +34,7 @@ public:
     void castShadow(SceneView& view, Vector3 position, const ShipAxes& axes, const Gear& gear, bool whole = true); // Not `whole`: no shadow at all.
     // sunlight is 0 in the shadow of a mountain and 1 in the sun, and thrust is 0 to 1. The flames are see-through, so they
     // are drawn on their own, after the sky.
-    void draw(const SceneView& view, const AtmosphereRenderer& air, Vector3 position, const ShipAxes& axes, float sunlight, float thrust, const Gear& gear, bool flamesOnly) const;
+    void draw(const SceneView& view, const AtmosphereRenderer& air, Vector3 position, const ShipAxes& axes, float sunlight, float thrust, const Gear& gear, bool flamesOnly, bool inTransit = false) const;
 
     // The hull in pieces, after an explosion. The last SCRAP_SHAPES are small bits of plates and girders.
     static constexpr int SCRAP_SHAPES = 4;

@@ -122,7 +122,7 @@ MoonShape::MoonShape(uint32_t s) : seed(s * 7919u + 13u) {
     parallelFor(6 * SIDE, [&](int row) {
         const int face = row / SIDE, j = row % SIDE;
         for (int i = 0; i < SIDE; ++i) rough[size_t(row) * SIDE + size_t(i)] = float(heightAt(directionOf(face, i * 2.0 / MAP - 1, j * 2.0 / MAP - 1), 130));
-    });
+    }, 8); // Leave CPU time for the loading animation and graphics driver.
 }
 
 double MoonShape::heightAt(Vec3d d, double finest) const {

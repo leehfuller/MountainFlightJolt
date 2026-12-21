@@ -36,23 +36,27 @@ float TileHeights::heightAt(double u, double v) const {
     return Lerp(Lerp(sample(x, y), sample(x + 1, y), fx), Lerp(sample(x, y + 1), sample(x + 1, y + 1), fx), fy);
 }
 
-TerrainSystem::TerrainSystem(uint32_t worldSeed) : seed(worldSeed) {
+TerrainSystem::TerrainSystem(uint32_t worldSeed, TilePool& pool, const Progress& progress) : seed(worldSeed), spare(pool.free) {
     while (glGetError() != GL_NO_ERROR) {}
     glGenFramebuffers(1, &framebuffer);
     glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
     land = GpuShader(FULLSCREEN_VERTEX_SHADER, LAND_SHADER, "the land");
     const auto bytes = [&](const char* source, const char* name) { return makeCube(FEATURE_SIZE, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GpuShader(FULLSCREEN_VERTEX_SHADER, source, name)); };
     climate = makeCube(CLIMATE_SIZE, GL_RGBA16, GL_RGBA, GL_UNSIGNED_SHORT, GpuShader(FULLSCREEN_VERTEX_SHADER, CLIMATE_SHADER, "the climate"));
+    if (progress) progress(0.06f);
     region = bytes(REGION_SHADER, "the regions");
     feature = bytes(FEATURE_SHADER, "the special landscapes");
     wild = bytes(WILD_SHADER, "the rare landscapes");
+    if (progress) progress(0.15f);
     base = makeCube(BASE_SIZE, GL_R16, GL_RED, GL_UNSIGNED_SHORT, land);
     baseHeights.resize(size_t(BASE_SIZE) * BASE_SIZE * 6);
     readBase();
+    if (progress) progress(0.29f);
     settle();
     bindCities(land, nullptr);
     drawCube(base, BASE_SIZE, land); // Again, with the ground of the cities.
     readBase();
+    if (progress) progress(0.45f);
     bindCities(land, nullptr);
 
     const GpuShader mapShader(FULLSCREEN_VERTEX_SHADER, MAP_SHADER, "the map");
@@ -75,20 +79,31 @@ TerrainSystem::TerrainSystem(uint32_t worldSeed) : seed(worldSeed) {
     surface = GpuShader(FULLSCREEN_VERTEX_SHADER, SURFACE_SHADER, "the surface");
     cover = GpuShader(FULLSCREEN_VERTEX_SHADER, PLANT_SHADER, "the plants");
     // All the graphics memory for the ground at once, because asking for it while flying makes the game stutter.
-    while (spare.size() < MOST_TILES + 8) spare.push_back(makeTextures());
+    while (spare.size() < MOST_TILES + 8) {
+        spare.push_back(makeTextures());
+        if (progress && spare.size() % 16 == 0) progress(0.48f + 0.14f * float(spare.size()) / (MOST_TILES + 8));
+    }
+    if (progress) progress(0.62f);
     while (spareBuffers.size() < 24) spareBuffers.push_back(makeBuffers());
     for (unsigned& id : scratch) id = makeTexture2D(HEIGHT_SIZE, HEIGHT_SIZE, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
     glEnable(GL_BLEND);
     if (glGetError() != GL_NO_ERROR) throw std::runtime_error("This graphics card or driver could not make the planet (OpenGL 3.3 is required)");
 }
 
+TerrainSystem::TilePool::~TilePool() {
+    for (const Textures& t : free) {
+        const unsigned ids[] = {t.height, t.surface, t.cover};
+        glDeleteTextures(3, ids);
+    }
+}
+
 TerrainSystem::~TerrainSystem() {
     for (auto& [id, tile] : tiles) {
         if (tile->arrived) glDeleteSync(tile->arrived);
         if (tile->buffers[0]) glDeleteBuffers(2, tile->buffers);
-        glDeleteTextures(1, &tile->height); glDeleteTextures(1, &tile->surface); glDeleteTextures(1, &tile->cover);
+        spare.push_back({tile->height, tile->surface, tile->cover});
     }
-    for (const Textures& t : spare) { glDeleteTextures(1, &t.height); glDeleteTextures(1, &t.surface); glDeleteTextures(1, &t.cover); }
+
     for (const Buffers& b : spareBuffers) { glDeleteBuffers(1, &b.height); glDeleteBuffers(1, &b.cover); }
     for (const unsigned id : {climate, region, feature, wild, settled, base, scratch[0], scratch[1]}) glDeleteTextures(1, &id);
     for (const City& city : towns.all()) glDeleteTextures(1, &city.blockMap);
@@ -163,7 +178,7 @@ void TerrainSystem::settle() {
     land.set("planRound", 0.0f);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDeleteTextures(1, &plan);
-    parallelFor(int(all.size()), [&](int i) { Cities::build(all[size_t(i)], plans[size_t(i)]); });
+    parallelFor(int(all.size()), [&](int i) { Cities::build(all[size_t(i)], plans[size_t(i)]); }, 8);
     for (City& c : all) {
         c.blockMap = makeTexture2D(City::BLOCKS, City::BLOCKS, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST);
         glBindTexture(GL_TEXTURE_2D, c.blockMap);
@@ -203,7 +218,16 @@ void TerrainSystem::drawCube(unsigned id, int size, const GpuShader& shader) {
         shader.set("cubeFace", face);
         shader.set("cubeSize", float(size));
         shader.set("texel", float(FACE_SIZE / size));
-        drawFullscreen();
+        // Bound the amount of terrain queued ahead of a loading frame. Scissor
+        // keeps the full face's coordinates and texture derivatives unchanged.
+        glEnable(GL_SCISSOR_TEST);
+        const int rows = std::min(size, 512 * 512 / size);
+        for (int y = 0; y < size; y += rows) {
+            glScissor(0, y, size, std::min(rows, size - y));
+            drawFullscreen();
+            glFinish();
+        }
+        glDisable(GL_SCISSOR_TEST);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     restoreRaylibState();
@@ -402,9 +426,11 @@ void TerrainSystem::update(Vec3d viewer, Vec3d velocity, int mostNewTiles) {
     dropOld();
 }
 
-void TerrainSystem::prepare(Vec3d viewer) {
+void TerrainSystem::prepare(Vec3d viewer, const Progress& progress) {
+    int batch = 0;
     do {
-        update(viewer, {}, 64);
+        update(viewer, {}, progress ? 12 : 64);
+        if (progress) progress(1.0f - 1.0f / float(++batch + 1));
         collect(true); // The real heights decide which tiles come next.
     } while (!wanted.empty());
     update(viewer, {}, 64);
